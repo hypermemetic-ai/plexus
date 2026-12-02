@@ -1,7 +1,7 @@
 //! An application whose connections are changed while it runs.
 //!   home HOME_KEY_FILE OPERATOR_PRINCIPAL CLIENT_ADDR DIAL_IN_ADDR
 use plexus::tls::{Identity, Listen};
-use plexus_registry::Control;
+use plexus_connections::Control;
 
 #[plexus::activation]
 mod studio {

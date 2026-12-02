@@ -553,6 +553,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "plexus-connections"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "plexus",
+ "plexus-ir",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "plexus-gen"
 version = "0.0.0"
 dependencies = [
@@ -590,18 +602,6 @@ dependencies = [
  "bytestring",
  "serde",
  "serde_json",
-]
-
-[[package]]
-name = "plexus-registry-activation"
-version = "0.1.0"
-dependencies = [
- "futures",
- "plexus",
- "plexus-ir",
- "serde",
- "serde_json",
- "tokio",
 ]
 
 [[package]]

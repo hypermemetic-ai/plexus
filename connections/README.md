@@ -1,4 +1,4 @@
-# registry
+# connections
 
 Connect services to a Plexus application while it runs.
 
@@ -45,17 +45,17 @@ Connect it, use it, and let it go:
 
 ```sh
 ax() { axon --key-file ada.key --server-key $(cat home.pub) wss://127.0.0.1:29781/ "$@"; }
-ax registry connect --name kiln --url wss://127.0.0.1:29783/ --key $(cat kiln.pub)
+ax connections connect --name kiln --url wss://127.0.0.1:29783/ --key $(cat kiln.pub)
 ax kiln heat --cone 6
-ax registry remove --name kiln
+ax connections remove --name kiln
 ```
 
 Now stop the listening kiln and have it dial in instead:
 
 ```sh
-ax registry accept --name kiln --key $(cat kiln.pub) --interface @kiln.ir
+ax connections accept --name kiln --key $(cat kiln.pub) --interface @kiln.ir
 $W dial kiln.key $(cat home.pub) $(cat ada.pub) wss://127.0.0.1:29782/   # its own terminal
-ax registry list
+ax connections list
 ax kiln heat --cone 6
 ```
 

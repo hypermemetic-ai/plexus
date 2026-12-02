@@ -1,7 +1,7 @@
 //! Services connected to an application while it runs.
 //!
 //! [`Control`] holds the application's live activations and its own key.
-//! [`Control::activation`] serves `registry` to authorized callers, and
+//! [`Control::activation`] serves `connections` to authorized callers, and
 //! [`Control::dial_in`] listens for services that only dial out. Each service
 //! is served at an ordinary top-level name, and each call to it is forwarded
 //! as its caller's, for the service to decide.
@@ -22,21 +22,21 @@ use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio::time::{sleep, timeout};
 
-pub use registry::{Registry, RegistryError, Service, State};
+pub use connections::{Connections, ConnectionsError, Service, State};
 
 const HANDSHAKE: Duration = Duration::from_secs(10);
 /// What an application answers a service that dials in: no methods at all.
-const HOST: &str = "plexus-registry/1";
+const HOST: &str = "plexus-connections/1";
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 #[plexus::activation(roles(viewer = ["list"], operator = [viewer, "connect", "accept", "replace", "remove"]))]
-pub mod registry {
+pub mod connections {
     use plexus::Json;
 
-    /// A service the registry holds.
+    /// A service held here.
     pub struct Service {
         pub name: String,
         /// The key it must prove.
@@ -56,42 +56,42 @@ pub mod registry {
         Down,
     }
 
-    pub enum RegistryError {
+    pub enum ConnectionsError {
         Invalid(String),
         /// The name is already served.
         Taken(String),
-        /// The registry did not connect this name.
+        /// This name was not connected here.
         NotManaged(String),
         Unreachable(String),
         /// What is missing from its interface, or differs.
         DoesNotFit(Vec<String>),
     }
 
-    pub struct Registry {
+    pub struct Connections {
         pub(super) control: super::Control,
     }
 
-    impl Registry {
+    impl Connections {
         /// Dial a service and serve it at `name`. `at` is its place there,
         /// `name` unless given. With an interface, it must fit.
-        pub async fn connect(&self, name: String, url: String, key: String, at: Option<String>, interface: Option<Json>) -> Result<(), RegistryError> {
+        pub async fn connect(&self, name: String, url: String, key: String, at: Option<String>, interface: Option<Json>) -> Result<(), ConnectionsError> {
             self.control.dial(name, url, key, at, interface, false).await
         }
 
         /// Let the service holding `key` dial in and be served at `name`,
         /// each time it fits the interface (an IR, as `_ir` answers it).
-        pub async fn accept(&self, name: String, key: String, interface: Json, at: Option<String>) -> Result<(), RegistryError> {
+        pub async fn accept(&self, name: String, key: String, interface: Json, at: Option<String>) -> Result<(), ConnectionsError> {
             self.control.admit(name, key, interface, at).await
         }
 
         /// Dial another service and serve it at a name already connected.
         /// Streams open on the old one continue.
-        pub async fn replace(&self, name: String, url: String, key: String, at: Option<String>, interface: Option<Json>) -> Result<(), RegistryError> {
+        pub async fn replace(&self, name: String, url: String, key: String, at: Option<String>, interface: Option<Json>) -> Result<(), ConnectionsError> {
             self.control.dial(name, url, key, at, interface, true).await
         }
 
         /// Stop serving a connected service. Its streams already open continue.
-        pub async fn remove(&self, name: String) -> Result<(), RegistryError> {
+        pub async fn remove(&self, name: String) -> Result<(), ConnectionsError> {
             self.control.remove(name).await
         }
 
@@ -185,10 +185,10 @@ impl Control {
         }))
     }
 
-    /// The activation to register, served at `registry`. Every method declares
+    /// The activation to register, served at `connections`. Every method declares
     /// a grant, so with no policy on the server nobody can call it.
-    pub fn activation(&self) -> Registry {
-        Registry { control: self.clone() }
+    pub fn activation(&self) -> Connections {
+        Connections { control: self.clone() }
     }
 
     pub fn list(&self) -> Vec<Service> {
@@ -212,33 +212,33 @@ impl Control {
         self.0.generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
 
-    fn may_change(&self, name: &str, replace: bool) -> Result<(), RegistryError> {
+    fn may_change(&self, name: &str, replace: bool) -> Result<(), ConnectionsError> {
         match (replace, lock(&self.0.slots).contains_key(name)) {
-            (true, false) => Err(RegistryError::NotManaged(name.into())),
-            (false, true) => Err(RegistryError::Taken(name.into())),
+            (true, false) => Err(ConnectionsError::NotManaged(name.into())),
+            (false, true) => Err(ConnectionsError::Taken(name.into())),
             _ => Ok(()),
         }
     }
 
-    fn install(&self, name: String, slot: Arc<Slot>, replace: bool) -> Result<(), RegistryError> {
+    fn install(&self, name: String, slot: Arc<Slot>, replace: bool) -> Result<(), ConnectionsError> {
         let entry = plexus::hold(name.clone(), Proxy(slot.clone()));
         let done = if replace { self.0.roots.replace(entry) } else { self.0.roots.insert(entry) };
         done.map_err(|e| match e.kind() {
-            io::ErrorKind::AlreadyExists => RegistryError::Taken(name.clone()),
-            io::ErrorKind::NotFound => RegistryError::NotManaged(name.clone()),
-            _ => RegistryError::Invalid(e.to_string()),
+            io::ErrorKind::AlreadyExists => ConnectionsError::Taken(name.clone()),
+            io::ErrorKind::NotFound => ConnectionsError::NotManaged(name.clone()),
+            _ => ConnectionsError::Invalid(e.to_string()),
         })?;
         lock(&self.0.slots).insert(name, slot);
         Ok(())
     }
 
-    async fn dial(&self, name: String, url: String, key: String, at: Option<String>, interface: Option<plexus::Json>, replace: bool) -> Result<(), RegistryError> {
+    async fn dial(&self, name: String, url: String, key: String, at: Option<String>, interface: Option<plexus::Json>, replace: bool) -> Result<(), ConnectionsError> {
         let at = place(at, &name)?;
-        let interface = interface.map(|i| fit::read(&i.0)).transpose().map_err(RegistryError::Invalid)?;
-        let dial = Dial::new(&self.0.me, &key).map_err(|e| RegistryError::Invalid(e.to_string()))?;
+        let interface = interface.map(|i| fit::read(&i.0)).transpose().map_err(ConnectionsError::Invalid)?;
+        let dial = Dial::new(&self.0.me, &key).map_err(|e| ConnectionsError::Invalid(e.to_string()))?;
         let _one = self.0.changing.lock().await;
         self.may_change(&name, replace)?;
-        let unreachable = |e: io::Error| RegistryError::Unreachable(e.to_string());
+        let unreachable = |e: io::Error| ConnectionsError::Unreachable(e.to_string());
         let (conn, driver) = timeout(HANDSHAKE, async {
             let (channel, _) = dial.connect(&url).await.map_err(unreachable)?;
             let (conn, driver) = Connection::new(channel, None);
@@ -250,7 +250,7 @@ impl Control {
             Ok((conn, driver))
         })
         .await
-        .map_err(|_| RegistryError::Unreachable("timed out".into()))??;
+        .map_err(|_| ConnectionsError::Unreachable("timed out".into()))??;
         let generation = self.next();
         let slot = Arc::new(Slot { key, at, url: Some(url), interface, link: Mutex::new(Link::Up(conn, generation)) });
         self.install(name, slot.clone(), replace)?;
@@ -265,25 +265,25 @@ impl Control {
         Ok(())
     }
 
-    async fn admit(&self, name: String, key: String, interface: plexus::Json, at: Option<String>) -> Result<(), RegistryError> {
+    async fn admit(&self, name: String, key: String, interface: plexus::Json, at: Option<String>) -> Result<(), ConnectionsError> {
         let at = place(at, &name)?;
-        let interface = fit::read(&interface.0).map_err(RegistryError::Invalid)?;
-        Listen::new(&self.0.me, [key.as_str()]).map_err(|e| RegistryError::Invalid(e.to_string()))?;
+        let interface = fit::read(&interface.0).map_err(ConnectionsError::Invalid)?;
+        Listen::new(&self.0.me, [key.as_str()]).map_err(|e| ConnectionsError::Invalid(e.to_string()))?;
         let _one = self.0.changing.lock().await;
         self.may_change(&name, false)?;
         if self.awaited(&key).is_some() {
-            return Err(RegistryError::Taken(key));
+            return Err(ConnectionsError::Taken(key));
         }
         let slot = Slot { key, at, url: None, interface: Some(interface), link: Mutex::new(Link::Waiting) };
         self.install(name, Arc::new(slot), false)
     }
 
-    async fn remove(&self, name: String) -> Result<(), RegistryError> {
+    async fn remove(&self, name: String) -> Result<(), ConnectionsError> {
         let _one = self.0.changing.lock().await;
         self.may_change(&name, true)?;
         // The slot goes first, so a dial-in under way finds its key gone.
         lock(&self.0.slots).remove(&name);
-        self.0.roots.remove(&name).map_err(|e| RegistryError::Invalid(e.to_string()))
+        self.0.roots.remove(&name).map_err(|e| ConnectionsError::Invalid(e.to_string()))
     }
 
     fn awaited(&self, key: &str) -> Option<Arc<Slot>> {
@@ -339,8 +339,8 @@ impl Control {
         let mut link = lock(&slot.link);
         if let Err(error) = checked {
             let why = match error {
-                RegistryError::DoesNotFit(misses) => misses.join("; "),
-                RegistryError::Unreachable(why) => why,
+                ConnectionsError::DoesNotFit(misses) => misses.join("; "),
+                ConnectionsError::Unreachable(why) => why,
                 _ => "its interface could not be read".into(),
             };
             // A connection that fits stays. This one is let go.
@@ -359,23 +359,23 @@ impl Control {
     }
 }
 
-fn place(at: Option<String>, name: &str) -> Result<String, RegistryError> {
+fn place(at: Option<String>, name: &str) -> Result<String, ConnectionsError> {
     let at = at.unwrap_or_else(|| name.to_owned());
     let ok = at.split('.').all(|part| {
         !part.is_empty() && !part.starts_with('_') && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     });
-    if ok { Ok(at) } else { Err(RegistryError::Invalid(format!("{at} is not a place"))) }
+    if ok { Ok(at) } else { Err(ConnectionsError::Invalid(format!("{at} is not a place"))) }
 }
 
 /// It must describe itself at its place, and fit the interface if there is one.
-async fn check(conn: &Connection, at: &str, interface: Option<&Ir>) -> Result<(), RegistryError> {
+async fn check(conn: &Connection, at: &str, interface: Option<&Ir>) -> Result<(), ConnectionsError> {
     let raw = conn
         .call(&format!("{at}._ir"), ())
         .await
-        .map_err(|e| RegistryError::Unreachable(format!("{at}: {e}")))?;
-    let offered = Ir::read_lenient(raw.get()).map_err(|e| RegistryError::Invalid(format!("its description: {}", e.0)))?.ir;
+        .map_err(|e| ConnectionsError::Unreachable(format!("{at}: {e}")))?;
+    let offered = Ir::read_lenient(raw.get()).map_err(|e| ConnectionsError::Invalid(format!("its description: {}", e.0)))?.ir;
     let misses = interface.map(|wanted| fit::misses(wanted, &offered)).unwrap_or_default();
-    if misses.is_empty() { Ok(()) } else { Err(RegistryError::DoesNotFit(misses)) }
+    if misses.is_empty() { Ok(()) } else { Err(ConnectionsError::DoesNotFit(misses)) }
 }
 
 /// Dial an application and offer `server` to it, again each time the

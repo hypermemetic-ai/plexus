@@ -49,7 +49,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let server = Arc::new(server);
     if mode == "dial" {
-        plexus_registry::offer(&me, to, home, server)?.await;
+        plexus_connections::offer(&me, to, home, server)?.await;
     } else {
         println!("wss://{}/", Listen::new(&me, [home.as_str()])?.spawn(to.parse()?, server).await?);
         std::future::pending::<()>().await;

@@ -1,5 +1,5 @@
 [package]
-name = "plexus-registry-activation"
+name = "plexus-connections"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
@@ -7,7 +7,7 @@ publish = false
 description = "Connect, accept, replace and remove services while a Plexus application runs"
 
 [lib]
-name = "plexus_registry"
+name = "plexus_connections"
 
 [dependencies]
 plexus = { path = "..", features = ["tls"] }

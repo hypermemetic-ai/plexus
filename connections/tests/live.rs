@@ -2,7 +2,7 @@
 use futures::StreamExt;
 use plexus::tls::{Dial, Identity, Listen};
 use plexus::{Activations, Connection, Serve, Server};
-use plexus_registry::{Control, offer};
+use plexus_connections::{Control, offer};
 use serde_json::{Value, json};
 use std::{future::Future, sync::Arc, time::Duration};
 use tokio::{net::TcpListener, task::JoinHandle, time::{sleep, timeout}};
@@ -128,14 +128,14 @@ async fn a_kiln_is_connected_and_decides_each_caller_itself() {
     let (ada, bob) = (client(&home, ADA).await, client(&home, BOB).await);
     let url = listening(10, kiln_server(100)).await;
     let params = json!({"name":"kiln","url":url,"key":key(10).principal(),"interface":interface()});
-    assert_eq!(call(&bob, "registry.connect", params.clone()).await.unwrap_err(), "forbidden");
+    assert_eq!(call(&bob, "connections.connect", params.clone()).await.unwrap_err(), "forbidden");
     assert!(!tree(&ada).await.contains("kiln"));
-    call(&ada, "registry.connect", params.clone()).await.unwrap();
+    call(&ada, "connections.connect", params.clone()).await.unwrap();
     assert!(tree(&ada).await.contains(kiln::HASH));
     assert_eq!(call(&ada, "kiln.who", json!({})).await.unwrap(), json!([100, key(ADA).principal()]));
     assert_eq!(call(&bob, "kiln.who", json!({})).await.unwrap_err(), "forbidden");
-    assert_eq!(call(&ada, "registry.connect", params).await.unwrap_err(), "taken");
-    call(&ada, "registry.remove", json!({"name":"kiln"})).await.unwrap();
+    assert_eq!(call(&ada, "connections.connect", params).await.unwrap_err(), "taken");
+    call(&ada, "connections.remove", json!({"name":"kiln"})).await.unwrap();
     assert_eq!(call(&ada, "kiln.who", json!({})).await.unwrap_err(), "not-found");
 }
 
@@ -146,7 +146,7 @@ async fn a_refused_connect_dials_nothing() {
     let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("wss://{}/", tcp.local_addr().unwrap());
     let params = json!({"name":"kiln","url":url,"key":key(10).principal()});
-    assert_eq!(call(&bob, "registry.connect", params).await.unwrap_err(), "forbidden");
+    assert_eq!(call(&bob, "connections.connect", params).await.unwrap_err(), "forbidden");
     assert!(timeout(Duration::from_millis(150), tcp.accept()).await.is_err());
 }
 
@@ -168,7 +168,7 @@ async fn the_wrong_service_adds_no_name() {
         (&url, 10, "kiln._ir", "invalid"),
     ] {
         let params = json!({"name":"kiln","url":url,"key":key(seed).principal(),"at":at,"interface":interface()});
-        assert_eq!(call(&ada, "registry.connect", params).await.unwrap_err(), code);
+        assert_eq!(call(&ada, "connections.connect", params).await.unwrap_err(), code);
         assert!(!tree(&ada).await.contains("kiln"));
     }
 }
@@ -178,10 +178,10 @@ async fn a_replaced_kiln_finishes_the_stream_it_had_open() {
     let home = home().await;
     let ada = client(&home, ADA).await;
     let (first, second) = (listening(10, kiln_server(100)).await, listening(11, kiln_server(200)).await);
-    call(&ada, "registry.connect", json!({"name":"kiln","url":first,"key":key(10).principal()})).await.unwrap();
+    call(&ada, "connections.connect", json!({"name":"kiln","url":first,"key":key(10).principal()})).await.unwrap();
     let mut open = ada.stream("kiln.heat", json!({"cone":6})).unwrap();
     assert_eq!(open.next().await.unwrap().unwrap().get(), "106");
-    call(&ada, "registry.replace", json!({"name":"kiln","url":second,"key":key(11).principal()})).await.unwrap();
+    call(&ada, "connections.replace", json!({"name":"kiln","url":second,"key":key(11).principal()})).await.unwrap();
     assert_eq!(call(&ada, "kiln.who", json!({})).await.unwrap()[0], 200);
     let mut rest = 1;
     while let Some(item) = open.next().await {
@@ -193,15 +193,15 @@ async fn a_replaced_kiln_finishes_the_stream_it_had_open() {
 }
 
 #[tokio::test]
-async fn the_authors_own_activations_are_not_the_registrys_to_change() {
+async fn the_authors_own_activations_cannot_be_changed() {
     let home = home().await;
     let ada = client(&home, ADA).await;
     let url = listening(10, kiln_server(1)).await;
-    for name in ["studio", "registry"] {
+    for name in ["studio", "connections"] {
         let params = json!({"name":name,"url":url,"key":key(10).principal(),"at":"kiln"});
-        assert_eq!(call(&ada, "registry.replace", params.clone()).await.unwrap_err(), "not-managed");
-        assert_eq!(call(&ada, "registry.connect", params).await.unwrap_err(), "taken");
-        assert_eq!(call(&ada, "registry.remove", json!({"name":name})).await.unwrap_err(), "not-managed");
+        assert_eq!(call(&ada, "connections.replace", params.clone()).await.unwrap_err(), "not-managed");
+        assert_eq!(call(&ada, "connections.connect", params).await.unwrap_err(), "taken");
+        assert_eq!(call(&ada, "connections.remove", json!({"name":name})).await.unwrap_err(), "not-managed");
     }
     assert_eq!(call(&ada, "studio.open", json!({})).await.unwrap(), true);
 }
@@ -210,8 +210,8 @@ async fn the_authors_own_activations_are_not_the_registrys_to_change() {
 async fn a_worker_dials_in_goes_and_comes_back() {
     let home = home().await;
     let (ada, bob) = (client(&home, ADA).await, client(&home, BOB).await);
-    assert_eq!(call(&bob, "registry.accept", accept(20)).await.unwrap_err(), "forbidden");
-    call(&ada, "registry.accept", accept(20)).await.unwrap();
+    assert_eq!(call(&bob, "connections.accept", accept(20)).await.unwrap_err(), "forbidden");
+    call(&ada, "connections.accept", accept(20)).await.unwrap();
     assert_eq!(call(&ada, "kiln.who", json!({})).await.unwrap_err(), "unavailable");
     // It serves `ready` too, which the interface doesn't ask for.
     let worker = dial_in(20, &home, kiln_server(300));
@@ -230,12 +230,12 @@ async fn a_worker_dials_in_goes_and_comes_back() {
 async fn a_worker_that_does_not_fit_is_named_and_not_bound_until_it_does() {
     let home = home().await;
     let ada = client(&home, ADA).await;
-    call(&ada, "registry.accept", accept(20)).await.unwrap();
+    call(&ada, "connections.accept", accept(20)).await.unwrap();
     let mut wrong = Server::new();
     other::kiln::Kiln.serve(&mut wrong, "kiln");
     let worker = dial_in(20, &home, Arc::new(wrong));
     until("refused", || async {
-        let said = call(&ada, "registry.list", json!({})).await.unwrap().to_string();
+        let said = call(&ada, "connections.list", json!({})).await.unwrap().to_string();
         said.contains("heat differs") && said.contains("who is missing")
     }).await;
     assert_eq!(call(&ada, "kiln.heat", json!({"cone":1})).await.unwrap_err(), "unavailable");
@@ -253,18 +253,18 @@ async fn only_an_accepted_key_dials_in_and_it_reaches_nothing() {
         let url = home.dial_in.clone();
         async move {
             let (channel, pin) = dial.connect(&url).await?;
-            plexus::peer::connect(channel, plexus::peer::Side::Dial, plexus::Caller::new(pin), kiln_server(1), "plexus-registry/1").await
+            plexus::peer::connect(channel, plexus::peer::Side::Dial, plexus::Caller::new(pin), kiln_server(1), "plexus-connections/1").await
         }
     };
     assert!(shake(20).await.is_err());
-    call(&ada, "registry.accept", accept(20)).await.unwrap();
+    call(&ada, "connections.accept", accept(20)).await.unwrap();
     assert!(shake(21).await.is_err());
     let (up, driver) = shake(20).await.unwrap();
     tokio::spawn(driver);
-    for method in ["studio.open", "registry.list", "kiln.who"] {
+    for method in ["studio.open", "connections.list", "kiln.who"] {
         assert_eq!(call(&up, method, json!({})).await.unwrap_err(), "not-found");
     }
-    call(&ada, "registry.remove", json!({"name":"kiln"})).await.unwrap();
+    call(&ada, "connections.remove", json!({"name":"kiln"})).await.unwrap();
     until("let go", || async { call(&up, "studio.open", json!({})).await == Err("closed".into()) }).await;
     assert!(shake(20).await.is_err());
 }
@@ -275,9 +275,9 @@ async fn an_interface_that_checks_nothing_or_a_key_used_twice_is_refused() {
     let ada = client(&home, ADA).await;
     let mut empty = accept(20);
     empty["interface"]["methods"] = json!([]);
-    assert_eq!(call(&ada, "registry.accept", empty).await.unwrap_err(), "invalid");
-    call(&ada, "registry.accept", accept(20)).await.unwrap();
+    assert_eq!(call(&ada, "connections.accept", empty).await.unwrap_err(), "invalid");
+    call(&ada, "connections.accept", accept(20)).await.unwrap();
     let mut again = accept(20);
     again["name"] = json!("glaze");
-    assert_eq!(call(&ada, "registry.accept", again).await.unwrap_err(), "taken");
+    assert_eq!(call(&ada, "connections.accept", again).await.unwrap_err(), "taken");
 }
