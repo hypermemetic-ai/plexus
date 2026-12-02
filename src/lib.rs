@@ -53,7 +53,7 @@ pub use application::{Application, MainInput, main};
 #[cfg(not(target_arch = "wasm32"))]
 mod registry;
 #[cfg(not(target_arch = "wasm32"))]
-pub use registry::{Activations, Registration, namespace};
+pub use registry::{Activations, Registration, hold, namespace};
 mod channel;
 mod input;
 pub use input::{Input, RawInput};

@@ -23,6 +23,15 @@ pub fn namespace<A: Serve>(name: impl Into<String>, activation: A) -> Registrati
     }
 }
 
+/// Serve a held child, such as a [`crate::Remote`], at a top-level name.
+/// The child answers for its own methods and description.
+pub fn hold(name: impl Into<String>, child: impl crate::Activation) -> Registration {
+    Registration {
+        name: name.into(),
+        install: Box::new(move |server, at| server.mount(at, Box::new(child))),
+    }
+}
+
 impl<A: Serve> From<A> for Registration {
     fn from(activation: A) -> Self {
         namespace(A::NAME, activation)

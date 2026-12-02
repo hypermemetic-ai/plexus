@@ -80,6 +80,64 @@ pub async fn connect(
     };
     future::try_join(send, receive).await?;
 
+    Ok(link(wire, side, principal, server, expects))
+}
+
+/// Accept a peer whose interface isn't known beforehand. Its offer is read
+/// first and answered with the interface it named, which is returned for the
+/// caller to check before it makes any call available. The peer must expect
+/// `server`, which is everything it can reach over this connection.
+pub async fn accept(
+    mut wire: Channel,
+    principal: Caller,
+    server: Arc<Server>,
+) -> io::Result<(
+    Connection,
+    String,
+    impl Future<Output = io::Result<()>> + Send + 'static + use<>,
+)> {
+    let interface = server
+        .interface()
+        .ok_or_else(|| invalid("peer server requires an interface hello"))?;
+    let bytes = wire
+        .receive
+        .try_next()
+        .await?
+        .ok_or_else(|| invalid("missing peer offer"))?;
+    let remote: Offer = serde_json::from_slice(&bytes).map_err(|_| invalid("invalid peer offer"))?;
+    if remote.protocol != "plexus-peer/1" || remote.side != Side::Dial {
+        return Err(invalid("incompatible peer protocol or connection side"));
+    }
+    if remote.expects != interface {
+        return Err(invalid(format!(
+            "peer expects {}, local interface is {interface}",
+            remote.expects
+        )));
+    }
+    let offered = remote.interface.to_owned();
+    let answer = Offer {
+        protocol: "plexus-peer/1",
+        side: Side::Accept,
+        interface,
+        expects: &offered,
+    };
+    wire.send
+        .send(Bytes::from(serde_json::to_vec(&answer)?))
+        .await?;
+    let (connection, drive) = link(wire, Side::Accept, principal, server, &offered);
+    Ok((connection, offered, drive))
+}
+
+fn link(
+    mut wire: Channel,
+    side: Side,
+    principal: Caller,
+    server: Arc<Server>,
+    expects: &str,
+) -> (
+    Connection,
+    impl Future<Output = io::Result<()>> + Send + 'static + use<>,
+) {
     let first = if side == Side::Dial { 1 } else { 2 };
     let (out, sending) = mpsc::channel::<Bytes>(32);
     let (mut replies, caller) = endpoint(out.clone(), wire.binary_input);
@@ -131,7 +189,7 @@ pub async fn connect(
         futures::try_join!(read, lifetime, sending.map(Ok).forward(wire.send))?;
         Ok(())
     };
-    Ok((connection, drive))
+    (connection, drive)
 }
 
 fn endpoint(out: mpsc::Sender<Bytes>, binary: bool) -> (mpsc::Sender<Bytes>, Channel) {
