@@ -57,6 +57,24 @@ pub mod yard {
             self.store.query_one("select count(*) from kept", &[], |r| r.get(0)).expect("a read").expect("a count")
         }
 
+        #[child]
+        pub fn cabinet(&self, label: &str) -> Shelf {
+            let _ = label;
+            Shelf::default()
+        }
+
+        #[child]
+        pub fn bin(&self, owner: &str, label: &str, name: u32, ready: bool, code: char) -> Shelf {
+            let _ = (owner, label, name, ready, code);
+            Shelf::default()
+        }
+
+        #[child]
+        pub fn private_shelf(&self, owner: &str, label: &str, name: u32) -> Shelf {
+            let _ = (owner, label, name);
+            Shelf::default()
+        }
+
         /// What the shelf keeps, asked through Rust, not through the server.
         pub fn on_the_shelf(&self) -> u32 {
             self.shelf.put("by the yard".into())
@@ -102,6 +120,23 @@ fn another_activations_name_is_not_its_database() {
         assert_eq!(put("yard.put", "a pot").await, 1, "the yard's kiln holds the yard's alone");
         assert_eq!(put("yard.shelf.put", "a bowl").await, 2, "the shelf's kiln holds the shelf's alone");
         assert_eq!(put("yard.put", "a cup").await, 2);
+        let long = "a".repeat(300);
+        let first = format!("yard.private-shelf[owner={long},label=../shelf%2C%3D%5D,name=01].put");
+        let ordered = format!("yard.private-shelf[name=1,label=../shelf%2C%3D%5D,owner={long}].put");
+        assert_eq!(put(&first, "plate").await, 1);
+        assert_eq!(put(&ordered, "cup").await, 2);
+        assert_eq!(put(&ordered.replace("name=1", "name=2"), "jug").await, 1);
+        assert_eq!(put("yard.private-shelf[owner=bob,label=../shelf%2C%3D%5D,name=1].put", "jug").await, 1);
+        assert_eq!(put("yard.cabinet[label=a%2Cb].put", "cup").await, 1);
+        assert_eq!(put("yard.cabinet[label=a%2cb].put", "plate").await, 2);
+        assert_eq!(put("yard.cabinet[label=a%252Cb].put", "vase").await, 1);
+
+        let bin = "yard.bin[owner=é,label=a.b%3D%5B%5D,name=42,ready=true,code=%2C].put";
+        assert_eq!(put(bin, "cup").await, 1);
+        assert_eq!(put("yard.bin[code=%2c,ready=true,name=0042,label=a.b%3d%5b%5d,owner=é].put", "dish").await, 2);
+        for (from, to) in [("owner=é", "owner=七"), ("a.b", "a%2Cb"), ("42", "43"), ("true", "false"), ("code=%2C", "code=%3D")] {
+            assert_eq!(put(&bin.replace(from, to), "new shelf").await, 1);
+        }
     });
     assert!(dir.join("yard.shelf/kiln.db").is_file());
 }

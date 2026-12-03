@@ -15,10 +15,10 @@
 //! as far as the caller's credit allows, and cross to the server in runs:
 //! one wake-up for all that were made meanwhile.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
-use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
@@ -26,7 +26,6 @@ use futures::channel::{mpsc, oneshot};
 use futures::future::{self, BoxFuture, Either, FutureExt, LocalBoxFuture};
 use futures::executor::LocalPool;
 use futures::stream::{Stream, StreamExt};
-use futures::task::LocalSpawnExt;
 use plexus_proto::{Failure, Raw};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -35,7 +34,7 @@ use serde_json::value::RawValue;
 use crate::{CallContext, lock};
 use crate::server::{Paced, Server, failure};
 
-type Job<A> = Box<dyn FnOnce(&Rc<A>) -> LocalBoxFuture<'static, ()> + Send>;
+pub(crate) type Job<A> = Box<dyn for<'a> FnOnce(&'a A) -> LocalBoxFuture<'a, ()> + Send>;
 
 /// How many items a stream makes before it steps aside for the other calls
 /// on its thread.
@@ -196,7 +195,6 @@ impl<A: Send + 'static> Later<A> {
     /// runtime, the thread enters it, so a method may use tokio's timers and
     /// sockets.
     pub fn start(self, activation: A) {
-        let mut taken = self.taken;
         #[cfg(feature = "tokio")]
         let runtime = tokio::runtime::Handle::try_current().ok();
         std::thread::Builder::new()
@@ -204,16 +202,15 @@ impl<A: Send + 'static> Later<A> {
             .spawn(move || {
                 #[cfg(feature = "tokio")]
                 let _entered = runtime.as_ref().map(|r| r.enter());
-                let activation = Rc::new(activation);
-                let mut pool = LocalPool::new();
-                let spawner = pool.spawner();
-                pool.run_until(async move {
-                    while let Some(job) = taken.next().await {
-                        let _ = spawner.spawn_local(job(&activation));
-                    }
-                });
+                LocalPool::new().run_until(self.run(&activation));
             })
             .expect("a thread for the activation");
+    }
+
+    // A selected child borrows its parent on this same executor until every
+    // handler of the opening has finished using it.
+    async fn run(self, activation: &A) {
+        self.taken.for_each_concurrent(None, |job| job(activation)).await;
     }
 }
 
@@ -236,11 +233,10 @@ impl<A: Send + 'static> Local<A> {
     /// One answer: `run` is called on the activation's thread with what
     /// `args` read, unless it failed. A panic fails the call `internal`; the
     /// caller leaving drops what `run` made.
-    pub fn call<P, F, Fut>(&self, args: Result<P, Failure>, run: F) -> BoxFuture<'static, Result<Raw, Failure>>
+    pub fn call<P, F>(&self, args: Result<P, Failure>, run: F) -> BoxFuture<'static, Result<Raw, Failure>>
     where
         P: Send + 'static,
-        F: FnOnce(Rc<A>, P) -> Fut + Send + 'static,
-        Fut: Future<Output = Result<Raw, Failure>> + 'static,
+        F: AsyncFnOnce(&A, P) -> Result<Raw, Failure> + Send + 'static,
     {
         self.submit(args, run)
     }
@@ -250,16 +246,15 @@ impl<A: Send + 'static> Local<A> {
     #[doc(hidden)]
     pub fn validate<F>(&self, call: CallContext, run: F) -> BoxFuture<'static, Result<(), Failure>>
     where
-        F: FnOnce(Rc<A>, CallContext) -> Result<(), Failure> + Send + 'static,
+        F: FnOnce(&A, CallContext) -> Result<(), Failure> + Send + 'static,
     {
-        self.submit(Ok(call), move |activation, call| async move { run(activation, call) })
+        self.submit(Ok(call), async move |activation, call| { run(activation, call) })
     }
 
-    fn submit<P, F, Fut, T>(&self, args: Result<P, Failure>, run: F) -> BoxFuture<'static, Result<T, Failure>>
+    fn submit<P, F, T>(&self, args: Result<P, Failure>, run: F) -> BoxFuture<'static, Result<T, Failure>>
     where
         P: Send + 'static,
-        F: FnOnce(Rc<A>, P) -> Fut + Send + 'static,
-        Fut: Future<Output = Result<T, Failure>> + 'static,
+        F: AsyncFnOnce(&A, P) -> Result<T, Failure> + Send + 'static,
         T: Send + 'static,
     {
         let args = match args {
@@ -271,7 +266,7 @@ impl<A: Send + 'static> Local<A> {
             if answer.is_canceled() {
                 return future::ready(()).boxed_local();
             }
-            let made = caught(run(a.clone(), args)).map(|r| r.and_then(|r| r));
+            let made = caught(run(a, args)).map(|r| r.and_then(|r| r));
             async move {
                 let mut answer = answer;
                 let got = match future::select(answer.cancellation(), std::pin::pin!(made)).await {
@@ -295,15 +290,41 @@ impl<A: Send + 'static> Local<A> {
         .boxed()
     }
 
+    /// Resolve a child on this thread. Its routes are returned as soon as it
+    /// is selected, while a borrowed child continues running on this job.
+    pub fn open<F>(&self, call: CallContext, run: F) -> BoxFuture<'static, Result<(Server, String), Failure>>
+    where
+        F: AsyncFnOnce(&A, CallContext, &Opening) -> Result<(), Failure> + Send + 'static,
+    {
+        let (send, receive) = oneshot::channel();
+        let job: Job<A> = Box::new(move |a| async move {
+            let opening = Opening(RefCell::new(Some(send)));
+            // Before publication the caller may cancel the factory. After
+            // publication the selected handlers own the lifetime of its jobs.
+            let canceled = future::poll_fn(|cx| opening.0.borrow_mut().as_mut()
+                .map_or(Poll::Pending, |send| send.poll_canceled(cx)));
+            let made = std::pin::pin!(caught(run(a, call, &opening)));
+            if let Either::Right((result, _)) = future::select(canceled, made).await
+                && let Some(send) = opening.0.borrow_mut().take()
+            {
+                let _ = send.send(Err(result.and_then(|r| r).err().unwrap_or_else(stopped)));
+            }
+        }.boxed_local());
+        let sent = self.jobs.unbounded_send(job);
+        async move {
+            sent.map_err(|_| stopped())?;
+            receive.await.map_err(|_| stopped())?
+        }.boxed()
+    }
+
     /// Many answers, worked out on the activation's thread only as far as
     /// the server's credit allows: `run` is called there and hands its
     /// stream to [`feed`]. A panic ends the stream with an `internal`
     /// failure; the server's side dropped drops the method's stream.
-    pub fn stream<P, F, Fut>(&self, args: Result<P, Failure>, run: F) -> Served
+    pub fn stream<P, F>(&self, args: Result<P, Failure>, run: F) -> Served
     where
         P: Send + 'static,
-        F: FnOnce(Rc<A>, P, Asks) -> Fut + Send + 'static,
-        Fut: Future<Output = ()> + 'static,
+        F: AsyncFnOnce(&A, P, Asks) + Send + 'static,
     {
         let args = match args {
             Ok(args) => args,
@@ -313,13 +334,36 @@ impl<A: Send + 'static> Local<A> {
         let asks = Asks(hop.clone());
         let job: Job<A> = Box::new(move |a| {
             let ending = Ending(asks.0.clone());
-            caught(run(a.clone(), args, asks)).map(move |r| ending.end(r.err())).boxed_local()
+            caught(run(a, args, asks)).map(move |r| ending.end(r.err())).boxed_local()
         });
         stamp!(within job);
         if self.jobs.unbounded_send(job).is_err() {
             return Served::failed(stopped());
         }
         Served { hop, taken: VecDeque::new() }
+    }
+}
+
+/// The routes for a single child selection. Never shared across openings.
+#[doc(hidden)]
+pub struct Opening(RefCell<Option<oneshot::Sender<Result<(Server, String), Failure>>>>);
+
+impl Opening {
+    pub async fn held<A: crate::Serve>(&self, child: &A, at: &str) {
+        let (local, later) = Local::later();
+        let mut server = Server::new();
+        child.held(&local, |value| value, &mut server, at);
+        drop(local);
+        let reply = self.0.borrow_mut().take().unwrap();
+        if reply.send(Ok((server, at.to_owned()))).is_ok() {
+            later.run(child).await;
+        }
+    }
+
+    pub fn mount(&self, child: Box<dyn crate::Activation>, at: &str) {
+        let mut server = Server::new();
+        server.mount(at, child);
+        let _ = self.0.borrow_mut().take().unwrap().send(Ok((server, at.to_owned())));
     }
 }
 

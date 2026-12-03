@@ -84,7 +84,15 @@ struct DescendantGate {
 #[derive(Clone)]
 enum Entry {
     Described(Place),
-    Mounted(String, Arc<dyn Activation>),
+    Mounted(String, Mount),
+}
+
+type SelectChild = Arc<dyn Fn(CallContext, String) -> BoxFuture<'static, Result<(Server, String), Failure>> + Send + Sync>;
+
+#[derive(Clone)]
+enum Mount {
+    Activation(Arc<dyn Activation>),
+    Child(&'static [&'static str], SelectChild),
 }
 
 /// Methods by name, served on as many channels as are handed to
@@ -308,11 +316,22 @@ impl Server {
     /// here; `_tree` lists its places, asked of it each time. Its credit and
     /// cancel are passed on as the caller sends them.
     pub fn mount(&mut self, at: &str, child: Box<dyn Activation>) {
-        self.places.push(Entry::Mounted(at.to_owned(), Arc::from(child)));
+        self.places.push(Entry::Mounted(at.to_owned(), Mount::Activation(Arc::from(child))));
     }
 
-    async fn find(&self, host: &Server, address: &str, caller: Option<Caller>, input: bool) -> Result<(Handler, CallContext), Failure> {
-        let not_found = || failure("not-found", &format!("no method {address}"));
+    /// Select a child on each opening under its address. The tree describes
+    /// the family once, without opening it or enumerating its keys.
+    #[doc(hidden)]
+    pub fn child<F>(&mut self, at: &str, keys: &'static [&'static str], select: F)
+    where
+        F: Fn(CallContext, String) -> BoxFuture<'static, Result<(Server, String), Failure>> + Send + Sync + 'static,
+    {
+        self.places.push(Entry::Mounted(at.to_owned(), Mount::Child(keys, Arc::new(select))));
+    }
+
+    async fn find(&self, host: &Server, address: &str, caller: Option<Caller>, input: bool, opened: Option<&str>) -> Result<(Handler, CallContext), Failure> {
+        let public_address = opened.unwrap_or(address);
+        let not_found = || failure("not-found", &format!("no method {public_address}"));
         if address == "_tree" {
             if input { return Err(failure("invalid-params", "_tree takes no input stream")); }
             let places = self.places.clone();
@@ -321,25 +340,25 @@ impl Server {
         let mut keyed = address.contains(['[', ']']).then(|| keyed_path(address)).transpose()?;
         let mut groups = keyed.as_mut().map(|path| std::mem::take(&mut path.groups)).unwrap_or_default();
         let name = keyed.as_ref().map_or(address, |path| path.name.as_str());
-        let (mut handler, leaf, mounted, grant) = if let Some(method) = self.methods.get(name) {
+        let method = self.methods.get(name);
+        let mounted = if let Some(method) = method {
             if input != method.input {
                 let why = if input { "this method takes no input stream" } else { "this method requires an input stream" };
                 return Err(failure("invalid-params", why));
             }
-            (method.handler.clone(), method.gate, None, method.grant)
+            None
         } else {
-            let (at, rest, child) = self.mounted(name).ok_or_else(not_found)?;
-            (Handler::Pass(child.clone(), rest.to_owned(), None), None, Some(at), None)
+            Some(self.mounted(name).ok_or_else(not_found)?)
         };
-        let reflection = matches!(handler, Handler::Reflect(_))
-            || mounted.is_some() && name.rsplit_once('.').is_some_and(|(_, suffix)| {
+        let leaf = method.and_then(|method| method.gate);
+        // Bare reflection on static places is public. A child selection
+        // always has to run, including when the requested method is _ir.
+        let reflection = opened.is_none() && keyed.is_none() && (method.is_some_and(|m| matches!(m.handler, Handler::Reflect(_)))
+            || matches!(mounted, Some((_, _, Mount::Activation(_)))) && name.rsplit_once('.').is_some_and(|(_, suffix)| {
                 matches!(suffix, "_ir" | "_hash") && name.split('.').all(valid_name)
-            });
-        if reflection && keyed.is_none() {
-            return Ok((handler, CallContext::new(caller, ContextKeys::default())));
-        }
+            }));
         let mut checks = Vec::new();
-        if !self.descendant_gates.is_empty() {
+        if !reflection && !self.descendant_gates.is_empty() {
             for (segment, (end, _)) in name.match_indices('.').enumerate() {
                 if let Some(guards) = self.descendant_gates.get(&name[..end]) {
                     let own = leaf.is_some_and(|leaf| leaf.segment == segment);
@@ -361,28 +380,48 @@ impl Server {
         } else {
             ContextKeys::default()
         };
-        if !groups.is_empty() {
-            let mount = mounted.map(segment);
-            if !mount.is_some_and(|mount| groups.keys().all(|&index| index >= mount)) {
-                return Err(failure("invalid-context", "context keys belong on the activation's segment"));
-            }
-            if let (Handler::Pass(_, method, keys), Some(path), Some(mount)) = (&mut handler, keyed.as_ref(), mount) {
-                *method = path.segments[mount + 1..].join(".");
-                if groups.contains_key(&mount) {
-                    let mounted = path.segments[mount];
-                    let start = mounted.find('[').expect("a parsed key group starts with '['");
-                    *keys = Some(mounted[start..].to_owned());
-                }
-            }
+        let depth = mounted.map(|(at, ..)| segment(at));
+        if groups.keys().any(|index| depth.is_none_or(|d| *index < d)) {
+            return Err(failure("invalid-context", "context keys belong on the activation's segment"));
         }
         for (validate, keys) in checks {
             caught(async { validate(CallContext::new(caller.clone(), keys)).await }).await??;
         }
-        if let Some(method) = grant {
-            host.grants.check(method, caller.as_ref())?;
-        }
+        let handler = if let Some((at, rest, mount)) = mounted {
+            let depth = segment(at);
+            let rest = keyed.as_ref().map_or_else(|| rest.to_owned(), |path| path.segments[depth + 1..].join("."));
+            match mount {
+                Mount::Activation(child) => {
+                    let group = groups.contains_key(&depth).then(|| {
+                        let part = keyed.as_ref().unwrap().segments[depth];
+                        part[part.find('[').unwrap()..].to_owned()
+                    });
+                    Handler::Pass(child.clone(), rest, group)
+                }
+                Mount::Child(names, open) => {
+                    let keys = groups.remove(&depth).unwrap_or_default();
+                    keys.check(names)?;
+                    let call = CallContext::new(caller.clone(), keys.clone());
+                    let (child, place) = caught(async { open(call, at.to_owned()).await }).await??;
+                    // A native child may use some of its selection keys in its
+                    // own context. Pass only the fields that context declares.
+                    let context = child.descendant_gates.get(&place).and_then(|g| g.first());
+                    let group = match context {
+                        Some(guard) => keys.group(guard.keys)?,
+                        None => String::new(),
+                    };
+                    return Box::pin(child.find(host, &format!("{place}{group}.{rest}"), caller, input, Some(public_address))).await;
+                }
+            }
+        } else {
+            let method = method.expect("a local method or a mount");
+            if !reflection && let Some(grant) = method.grant {
+                host.grants.check(grant, caller.as_ref())?;
+            }
+            method.handler.clone()
+        };
         let mut context = CallContext::new(caller, keys);
-        if let Some(peers) = &host.peers
+        if !reflection && let Some(peers) = &host.peers
             && let Some((root, rest)) = name.split_once('.')
             && root == peers.root
         {
@@ -394,7 +433,7 @@ impl Server {
         Ok((handler, context))
     }
 
-    fn mounted<'a, 'b>(&'a self, name: &'b str) -> Option<(&'a str, &'b str, &'a Arc<dyn Activation>)> {
+    fn mounted<'a, 'b>(&'a self, name: &'b str) -> Option<(&'a str, &'b str, &'a Mount)> {
         // The child mounted deepest that the name is under.
         self.places
             .iter()
@@ -624,7 +663,7 @@ async fn run(
         })?;
         let given = open.params;
         let params = given.clone().unwrap_or_else(|| raw(&serde_json::Map::new()).expect("{} is JSON"));
-        let (handler, mut context) = routes.find(&server, &open.method, caller, open.input).await?;
+        let (handler, mut context) = routes.find(&server, &open.method, caller, open.input, None).await?;
         context.input = input;
         match handler {
             Handler::One(f) | Handler::Reflect(f) => match caught(f(params, context)).await.and_then(|answer| answer) {
@@ -732,7 +771,8 @@ async fn tree(places: Vec<Entry>) -> Result<Raw, Failure> {
     for entry in places {
         match entry {
             Entry::Described(place) => out.push(place),
-            Entry::Mounted(at, child) => match child.tree(&at).await {
+            Entry::Mounted(at, Mount::Child(..)) => out.push(Place { place: at, hash: None }),
+            Entry::Mounted(at, Mount::Activation(child)) => match child.tree(&at).await {
                 Ok(places) => out.extend(places),
                 Err(_) => out.push(Place { place: at, hash: None }),
             },

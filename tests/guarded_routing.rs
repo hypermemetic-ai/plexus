@@ -245,3 +245,31 @@ async fn a_cancel_during_validation_leaves_the_remote_untouched() {
     );
     assert_eq!(dispatches.load(Ordering::Relaxed), 0);
 }
+
+#[tokio::test]
+async fn a_mount_forwards_the_original_spelling_of_escaped_groups() {
+    struct Inspect(Remote);
+    impl Activation for Inspect {
+        fn pass(&self, method: &str, params: Option<Raw>) -> Passed {
+            self.0.pass(method, params)
+        }
+
+        fn pass_keyed(&self, keys: &str, method: &str, _: Option<Raw>) -> Result<Passed, Failure> {
+            Ok(self.0.pass("inspect", Some(raw(&(keys, method))?)))
+        }
+
+        fn tree(&self, at: &str) -> BoxFuture<'static, Result<Vec<Place>, Failure>> {
+            self.0.tree(at)
+        }
+    }
+
+    let mut far = Server::new();
+    far.method("far.inspect", |params| async { Ok(params) });
+    let mut near = Server::new();
+    near.mount("parent.child", Box::new(Inspect(Remote::new(connect(far, "service"), "far"))));
+    let conn = connect(near, "viewer");
+    let keys = "[zone=naïve%2croom%3D1.x]";
+    let rest = "shelf[label=t%5Dp%25%5b].read";
+    let response = conn.call(&format!("parent.child{keys}.{rest}"), ()).await.unwrap();
+    assert_eq!(serde_json::from_str::<(String, String)>(response.get()).unwrap(), (keys.to_owned(), rest.to_owned()));
+}

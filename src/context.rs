@@ -29,10 +29,99 @@ pub trait Context<A>: Sized {
 #[derive(Clone, Default)]
 pub struct ContextKeys(HashMap<String, String>);
 
+// Only these ASCII bytes acquire a new spelling in a key value. Older
+// literal percent signs followed by other text keep their original meaning.
+const ESCAPES: [(char, &str); 5] = [('%', "%25"), (',', "%2C"), ('=', "%3D"), ('[', "%5B"), (']', "%5D")];
+
 impl ContextKeys {
+    /// Whether a decoded key value can be addressed in a bracketed group.
+    pub fn valid_value(value: &str) -> bool {
+        !value.is_empty() && !value.bytes().any(|b| b.is_ascii_control())
+    }
+
+    /// Write one logical key value into a path. Names and delimiters are
+    /// written separately. Periods and Unicode are ordinary value text.
+    pub fn encode_value(value: &str) -> Result<String, Failure> {
+        if !Self::valid_value(value) { return Err(invalid("a context key must be nonempty and contain no control bytes")); }
+        let mut wire = String::with_capacity(value.len());
+        for c in value.chars() {
+            match ESCAPES.iter().find(|(raw, _)| c == *raw) {
+                Some((_, escaped)) => wire.push_str(escaped),
+                None => wire.push(c),
+            }
+        }
+        Ok(wire)
+    }
+
+    /// Read one wire value after splitting the group. Decode a reserved
+    /// escape exactly once, so e.g. `%252C` represents the text `%2C`.
+    fn decode_value(mut wire: &str) -> Result<String, Failure> {
+        if !Self::valid_value(wire) || wire.contains(['[', ']', ',', '=']) {
+            return Err(invalid("invalid value in context key"));
+        }
+        let mut value = String::with_capacity(wire.len());
+        while let Some((plain, rest)) = wire.split_once('%') {
+            value.push_str(plain);
+            if let Some(hex) = rest.get(..2)
+                && let Some((raw, _)) = ESCAPES.iter().find(|(_, escaped)| hex.eq_ignore_ascii_case(&escaped[1..]))
+            {
+                value.push(*raw);
+                wire = &rest[2..];
+            } else {
+                value.push('%');
+                wire = rest;
+            }
+        }
+        value.push_str(wire);
+        Ok(value)
+    }
+
+    /// Borrow a key's original text for a child taking `&str`.
+    pub fn text(&self, key: &str) -> Result<&str, Failure> {
+        self.0.get(key).map(String::as_str).ok_or_else(|| missing(key))
+    }
+
     /// Read a declared key using its field type's `FromStr` implementation.
     pub fn parse<T: FromStr>(&self, key: &str) -> Result<T, Failure> {
-        self.0.get(key).ok_or_else(|| missing(key))?.parse().map_err(|_| invalid(&format!("invalid context key `{key}`")))
+        self.text(key)?.parse().map_err(|_| invalid(&format!("invalid context key `{key}`")))
+    }
+
+    fn pairs<'a>(&'a self, names: &'a [&str]) -> impl Iterator<Item = Result<(&'a str, &'a str), Failure>> {
+        names.iter().map(|&name| Ok((name, self.text(name)?)))
+    }
+
+    /// Re-encode decoded fields when projecting them into a selected context.
+    pub(crate) fn group(&self, names: &[&str]) -> Result<String, Failure> {
+        if names.is_empty() { return Ok(String::new()); }
+        let pairs = self.pairs(names).map(|pair| {
+            let (name, value) = pair?;
+            Ok(format!("{name}={}", Self::encode_value(value)?))
+        }).collect::<Result<Vec<_>, Failure>>()?;
+        Ok(format!("[{}]", pairs.join(",")))
+    }
+
+    /// Select a stable store directory, even for a long key or one containing
+    /// slashes. Include the parent path (possibly an enclosing selection) and
+    /// each declared key name and value. Control bytes cannot occur in keys.
+    #[doc(hidden)]
+    pub fn child_place(&self, at: &str, names: &[&str], canonical: impl Fn(&str) -> Option<String>) -> Result<String, Failure> {
+        #[cfg(feature = "store")]
+        if !names.is_empty() {
+            use sha2::{Digest, Sha256};
+            let mut hash = Sha256::new();
+            hash.update(at);
+            for pair in self.pairs(names) {
+                let (key, value) = pair?;
+                hash.update([0]);
+                hash.update(key);
+                hash.update([0]);
+                hash.update(canonical(key).as_deref().unwrap_or(value));
+            }
+            return Ok(format!("_key.{:x}", hash.finalize()));
+        }
+        #[cfg(not(feature = "store"))]
+        let _ = (names, canonical);
+        Ok(at.to_owned())
     }
 
     pub(crate) fn check(&self, expected: &[&str]) -> Result<(), Failure> {
@@ -134,10 +223,10 @@ pub(crate) fn keyed_path(mut rest: &str) -> Result<KeyedPath<'_>, Failure> {
             let mut values = HashMap::new();
             for key in keys.split(',') {
                 let (key, value) = key.split_once('=').ok_or_else(|| invalid("context keys must be written as `name=value`"))?;
-                if !valid_name(key) || value.is_empty() || value.bytes().any(|b| b.is_ascii_control() || b"[],=".contains(&b)) {
-                    return Err(invalid("invalid name or value in context key"));
+                if !valid_name(key) {
+                    return Err(invalid("invalid name in context key"));
                 }
-                if values.insert(key.to_owned(), value.to_owned()).is_some() {
+                if values.insert(key.to_owned(), ContextKeys::decode_value(value)?).is_some() {
                     return Err(invalid(&format!("duplicate context key `{key}`")));
                 }
             }
@@ -154,4 +243,48 @@ pub(crate) fn keyed_path(mut rest: &str) -> Result<KeyedPath<'_>, Failure> {
 
 pub(crate) fn valid_name(name: &str) -> bool {
     !name.is_empty() && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_values_and_many_keys_stay_on_one_segment() {
+        let long = "x.[a,b]=%".repeat(8192);
+        let mut pairs = (0..512).map(|i| format!("k{i}={i}")).collect::<Vec<_>>();
+        pairs.push(format!("label={}", ContextKeys::encode_value(&long).unwrap()));
+        pairs.reverse();
+        let address = format!("parent.child[{}].read", pairs.join(","));
+        let path = keyed_path(&address).unwrap();
+        assert_eq!(path.name, "parent.child.read");
+        let keys = &path.groups[&1];
+        assert_eq!(keys.text("label").unwrap(), long);
+        for i in 0..512 {
+            assert_eq!(keys.parse::<usize>(&format!("k{i}")).unwrap(), i);
+        }
+    }
+
+    #[test]
+    fn key_values_escape_only_reserved_bytes_and_decode_once() {
+        for (value, wire) in [
+            ("a,b=c[d].e", "a%2Cb%3Dc%5Bd%5D.e"),
+            ("🪴.é/%2C%00%ff", "🪴.é/%252C%2500%25ff"),
+            ("%", "%25"),
+        ] {
+            assert_eq!(ContextKeys::encode_value(value).unwrap(), wire);
+            assert_eq!(ContextKeys::decode_value(wire).unwrap(), value);
+        }
+        assert_eq!(ContextKeys::decode_value("%5b%2c%5d%3d%25").unwrap(), "[,]=%");
+        for old in ["100%", "%41", "%FF", "%00", "%x", "%%", "%é"] {
+            assert_eq!(ContextKeys::decode_value(old).unwrap(), old);
+        }
+        for bad in ["", "x\n", "x\x7f"] {
+            assert!(ContextKeys::encode_value(bad).is_err());
+            assert!(ContextKeys::decode_value(bad).is_err());
+        }
+        for raw_delimiter in ["=", "[", "]", ","] {
+            assert!(ContextKeys::decode_value(raw_delimiter).is_err());
+        }
+    }
 }

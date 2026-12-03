@@ -205,7 +205,7 @@ pub fn current() -> Key {
 
 /// A job for an activation thread, as `served` keeps them.
 #[cfg(not(target_arch = "wasm32"))]
-type Job<A> = Box<dyn FnOnce(&std::rc::Rc<A>) -> futures::future::LocalBoxFuture<'static, ()> + Send>;
+use crate::served::Job;
 
 /// A job for an activation thread that works for the call current now:
 /// stamped when it is taken and first polled, and every poll of it says so.
