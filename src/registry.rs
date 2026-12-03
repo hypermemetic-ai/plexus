@@ -1,5 +1,6 @@
 //! Atomically replaceable native activation roots, shared by every transport.
 use crate::context::valid_name;
+use crate::server::LiveRoutes;
 use crate::{Serve, Server, lock};
 use std::collections::BTreeMap;
 use std::io;
@@ -155,8 +156,10 @@ impl Activations {
     pub fn server(&self) -> Server {
         Server::live(self.clone())
     }
+}
 
-    pub(crate) fn bind_runtime(&self) -> io::Result<()> {
+impl LiveRoutes for Activations {
+    fn bind_runtime(&self) -> io::Result<()> {
         let (generation, runtime) = {
             let mut state = lock(&self.state);
             let runtime = state.running.get_or_insert_with(Runtime::here).clone();
@@ -168,7 +171,7 @@ impl Activations {
         Ok(())
     }
 
-    pub(crate) fn routes(&self) -> io::Result<Arc<Server>> {
+    fn routes(&self) -> io::Result<Arc<Server>> {
         let (generation, runtime) = {
             let state = lock(&self.state);
             (

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::str::FromStr;
 
-use crate::server::failure;
+use crate::failure::failure;
 use crate::{Caller, Failure};
 
 /// Resolve a transport-proved caller against the activation's own state.

@@ -14,6 +14,8 @@ tokio = ["dep:tokio", "dep:tokio-util", "dep:tungstenite"]
 # component the import plexus:store/sql, answered by the host's one SQLite
 # (engine/), so a component that stores needs no C compiler.
 store = ["dep:rusqlite", "dep:wit-bindgen", "dep:sha2"]
+# Read operator grant declarations at startup.
+grant-file = ["dep:syn"]
 # A call stamped at every stage, on both ends, for `benches/trace.rs`.
 # Off: none of its code exists.
 trace = []
@@ -22,7 +24,7 @@ tls = ["tokio", "tokio/time", "tokio/sync", "dep:base64", "dep:rcgen", "dep:rust
 
 [dependencies]
 sha2 = { version = "0.10", optional = true }
-syn = { version = "2", default-features = false, features = ["parsing", "derive"] }
+syn = { version = "2", optional = true, default-features = false, features = ["parsing", "derive"] }
 plexus-macros = { path = "../plexus-macros" }
 plexus-proto = { path = "../plexus-proto" }
 bytes = "1"
@@ -52,6 +54,10 @@ libtest-mimic = "0.8"
 name = "test-kiln"
 path = "src/bin/test-kiln/main.rs"
 required-features = ["tokio"]
+
+[[test]]
+name = "grant_file"
+required-features = ["grant-file"]
 
 [[test]]
 name = "stdio"

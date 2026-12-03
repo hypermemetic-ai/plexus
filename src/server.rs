@@ -3,18 +3,16 @@
 use std::collections::HashMap;
 use std::io;
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
 
 use futures::channel::mpsc;
 use futures::future::{self, AbortHandle, Abortable, BoxFuture, Either, FutureExt};
-use futures::task::AtomicWaker;
 use futures::stream::{BoxStream, FuturesUnordered, StreamExt};
 use plexus_proto::{Body, CallId, Failure, Frame, Kind, Numbering, Open, Raw};
-use serde::Serialize;
 
 use crate::channel::{Channel, Out, pump};
+use crate::credit::Credit;
+use crate::failure::{failure, raw};
 use crate::input::InputItem;
 use crate::context::{keyed_path, valid_name};
 use crate::{Activation, CallContext, Caller, ContextKeys, Place, lock};
@@ -95,6 +93,14 @@ enum Mount {
     Child(&'static [&'static str], SelectChild),
 }
 
+/// A live catalog prepares its roots on the serving runtime and supplies
+/// the current routes for each new call.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) trait LiveRoutes: Send + Sync {
+    fn bind_runtime(&self) -> io::Result<()>;
+    fn routes(&self) -> io::Result<Arc<Server>>;
+}
+
 /// Methods by name, served on as many channels as are handed to
 /// [`serve`](Server::serve).
 #[derive(Default)]
@@ -107,7 +113,7 @@ pub struct Server {
     places: Vec<Entry>,
     interface: Option<String>,
     #[cfg(not(target_arch = "wasm32"))]
-    registry: Option<crate::Activations>,
+    registry: Option<Box<dyn LiveRoutes>>,
 }
 
 impl Server {
@@ -116,9 +122,9 @@ impl Server {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn live(registry: crate::Activations) -> Self {
+    pub(crate) fn live(registry: impl LiveRoutes + 'static) -> Self {
         let mut server = Self::new();
-        server.registry = Some(registry);
+        server.registry = Some(Box::new(registry));
         // The catalog identity is stable; individual roots expose their current hashes.
         server.hello("plexus-live");
         server
@@ -577,39 +583,6 @@ struct Running {
     abort: AbortHandle,
 }
 
-/// How many items a stream may still write, and who waits to write one.
-/// Atomic, so an item takes its credit with no lock.
-pub(crate) struct Credit {
-    left: AtomicU32,
-    wake: AtomicWaker,
-}
-
-impl Credit {
-    pub(crate) fn new(left: u32) -> Self {
-        Self { left: AtomicU32::new(left), wake: AtomicWaker::new() }
-    }
-
-    pub(crate) fn grant(&self, n: u32) {
-        let _ = self.left.fetch_update(Ordering::AcqRel, Ordering::Acquire, |left| Some(left.saturating_add(n)));
-        self.wake.wake();
-    }
-
-    /// Up to `most` of the credit there is, or `Pending` with the waker kept
-    /// if there is none.
-    pub(crate) fn poll_take(&self, cx: &mut Context<'_>, most: u32) -> Poll<u32> {
-        let take = || self.left.fetch_update(Ordering::AcqRel, Ordering::Acquire, |left| (left > 0).then(|| left - left.min(most)));
-        if let Ok(left) = take() {
-            return Poll::Ready(left.min(most));
-        }
-        self.wake.register(cx.waker());
-        // Granted between the first look and the waker kept.
-        match take() {
-            Ok(left) => Poll::Ready(left.min(most)),
-            Err(_) => Poll::Pending,
-        }
-    }
-}
-
 /// Run every call handed in, together, until no more can be.
 async fn run_all(mut started: mpsc::UnboundedReceiver<BoxFuture<'static, ()>>) {
     let mut running = FuturesUnordered::new();
@@ -791,19 +764,4 @@ async fn caught<T>(answer: impl Future<Output = T>) -> Result<T, Failure> {
             .unwrap_or_default();
         failure("internal", &message)
     })
-}
-
-pub(crate) fn failure(code: &str, message: &str) -> Failure {
-    Failure { code: code.to_owned(), message: message.to_owned(), data: None }
-}
-
-/// A value as JSON: what a method answers.
-pub fn raw<T: Serialize + ?Sized>(value: &T) -> Result<Raw, Failure> {
-    Raw::of(value).map_err(|e| failure("internal", &e.to_string()))
-}
-
-/// A method's failure: a code a program matches on, a sentence for a
-/// person, and data.
-pub fn fail(code: &str, message: &str, data: impl Serialize) -> Failure {
-    Failure { data: Raw::of(&data).ok(), ..failure(code, message) }
 }

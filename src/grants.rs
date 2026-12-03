@@ -5,7 +5,7 @@ use plexus_proto::Open;
 use serde::{Deserialize, Serialize};
 
 use crate::context::keyed_path;
-use crate::server::failure;
+use crate::failure::failure;
 use crate::{Caller, Failure, Raw, require_caller};
 
 // A separate open address makes a receiver without forwarding support fail
@@ -104,10 +104,7 @@ impl Grants {
         let public_metadata =
             path.groups.is_empty() && matches!(path.segments.last(), Some(&"_ir" | &"_hash"));
         admit(&path.name, allowed.contains(&path.name), public_metadata)?;
-        let caller = Caller {
-            principal: call.principal.into(),
-            via: Some(peer.principal.clone()),
-        };
+        let caller = peer.vouch_for(call.principal);
         Ok((
             Open {
                 method: call.method,

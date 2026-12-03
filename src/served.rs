@@ -31,8 +31,34 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
-use crate::{CallContext, lock};
-use crate::server::{Paced, Server, failure};
+use crate::{CallContext, PeerDependency, lock};
+use crate::failure::failure;
+use crate::server::{Paced, Server};
+
+/// An activation `#[activation]` wrote the serving side of (native builds).
+pub trait Serve: Send + Sized + 'static {
+    /// Where it is served unless told otherwise: its own name.
+    const NAME: &'static str;
+    /// Interfaces requested by this activation's native methods.
+    const PEER_INJECTIONS: &'static [PeerDependency] = &[];
+    /// Register every method on `server` under `at`, with its IR and hash,
+    /// and every child under `<at>.<child>`; say its hash at hello.
+    fn serve(self, server: &mut Server, at: &str);
+    /// The same without the hello, for an activation that lives inside
+    /// another `P` on `P`'s thread: `get` finds it there. What `serve` and a
+    /// parent's `held` call.
+    #[doc(hidden)]
+    fn held<P, G>(&self, local: &Local<P>, get: G, server: &mut Server, at: &str)
+    where
+        P: Send + 'static,
+        G: for<'a> Fn(&'a P) -> &'a Self + Copy + Send + Sync + 'static;
+}
+
+/// Register an activation on an existing server under its declared namespace.
+/// To choose a different mount path, use [`Serve::serve`].
+pub fn serve<A: Serve>(activation: A, server: &mut Server) {
+    activation.serve(server, A::NAME);
+}
 
 pub(crate) type Job<A> = Box<dyn for<'a> FnOnce(&'a A) -> LocalBoxFuture<'a, ()> + Send>;
 
@@ -349,7 +375,7 @@ impl<A: Send + 'static> Local<A> {
 pub struct Opening(RefCell<Option<oneshot::Sender<Result<(Server, String), Failure>>>>);
 
 impl Opening {
-    pub async fn held<A: crate::Serve>(&self, child: &A, at: &str) {
+    pub async fn held<A: Serve>(&self, child: &A, at: &str) {
         let (local, later) = Local::later();
         let mut server = Server::new();
         child.held(&local, |value| value, &mut server, at);

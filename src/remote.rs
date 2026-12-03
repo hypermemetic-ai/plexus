@@ -60,7 +60,7 @@ impl Activation for Remote {
         }
         let caller = crate::require_caller(caller)?;
         let body = crate::grants::Forwarded { method: address, principal: caller.principal().into(), params };
-        let envelope = Raw::of(&body).map_err(|_| crate::server::failure("internal", "cannot encode the forwarded call"))?;
+        let envelope = Raw::of(&body).map_err(|_| crate::failure::failure("internal", "cannot encode the forwarded call"))?;
         Ok(self.conn.pass_from(crate::grants::FORWARD, Some(envelope), input))
     }
 
@@ -69,9 +69,9 @@ impl Activation for Remote {
         async move {
             let raw = call.await.map_err(|e| match e {
                 crate::Error::Failed(f) => f,
-                _ => crate::server::failure("unavailable", "the connection to it has closed"),
+                _ => crate::failure::failure("unavailable", "the connection to it has closed"),
             })?;
-            let places: Vec<Place> = serde_json::from_str(raw.get()).map_err(|e| crate::server::failure("internal", &format!("its _tree: {e}")))?;
+            let places: Vec<Place> = serde_json::from_str(raw.get()).map_err(|e| crate::failure::failure("internal", &format!("its _tree: {e}")))?;
             // Its places under where it is served, renamed under where it is held.
             Ok(places
                 .into_iter()

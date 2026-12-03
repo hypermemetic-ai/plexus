@@ -251,6 +251,8 @@ methods. A direct `Remote::wss` continues to use the service identity.
 
 ### Loading resource grants at startup
 
+Enable the `grant-file` feature on your `plexus` dependency to use the loader.
+
 ```rust
 let grants: Vec<plexus::Grant<Principal, Method, Target>> =
     plexus::Grant::load_file_from_env("MENGER_GRANTS", None)?;

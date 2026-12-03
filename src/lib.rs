@@ -49,12 +49,17 @@ macro_rules! stamp {
 #[cfg(feature = "tokio")]
 mod application;
 #[cfg(feature = "tokio")]
-pub use application::{Application, MainInput, main};
+pub use application::{Application, MainInput, main, main_with};
 #[cfg(not(target_arch = "wasm32"))]
 mod registry;
 #[cfg(not(target_arch = "wasm32"))]
 pub use registry::{Activations, Registration, hold, namespace};
+// The dependency order for these modules is checked in tests/module_order.rs.
+mod activation;
+mod base;
 mod channel;
+mod credit;
+mod failure;
 mod input;
 pub use input::{Input, RawInput};
 #[cfg(feature = "tokio")]
@@ -87,80 +92,26 @@ pub mod trace;
 #[cfg(feature = "tokio")]
 pub mod ws;
 
+pub use activation::Activation;
+use base::lock;
+pub use base::{Bytes, Caller, Json, Place, Progress, yield_now};
+/// The authenticated user supplied to an activation method.
+pub use base::Caller as User;
 pub use channel::{Channel, pair};
+pub use credit::{TOP_UP, WINDOW};
+pub use failure::{fail, raw};
 /// The `bytes` crate, whose `Bytes` a [`Channel`] carries.
 pub use bytes;
-pub use connection::{Connection, Error, Items, Passed, TOP_UP, WINDOW};
+pub use connection::{Connection, Error, Items, Passed};
 pub use context::{CallContext, Context, ContextKeys, FromCaller, require_caller};
 pub use remote::Remote;
 pub use plexus_macros::{activation, Context};
 pub use plexus_proto::{Failure, Raw};
-pub use server::{Server, fail, raw};
+#[cfg(not(target_arch = "wasm32"))]
+pub use served::{Serve, serve};
+pub use server::Server;
 #[cfg(feature = "store")]
 pub use store::Store;
-
-fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// Raw octets.
-pub type Bytes = Vec<u8>;
-
-/// Any JSON value, kept as its text. In a body it is the value itself.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Json(pub String);
-
-impl serde::Serialize for Json {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        serde_json::value::RawValue::from_string(self.0.clone()).map_err(serde::ser::Error::custom)?.serialize(s)
-    }
-}
-
-impl<'de> serde::Deserialize<'de> for Json {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Json, D::Error> {
-        Ok(Json(Box::<serde_json::value::RawValue>::deserialize(d)?.get().to_owned()))
-    }
-}
-
-/// An activation `#[activation]` wrote the serving side of (native builds).
-#[cfg(not(target_arch = "wasm32"))]
-pub trait Serve: Send + Sized + 'static {
-    /// Where it is served unless told otherwise: its own name.
-    const NAME: &'static str;
-    /// Interfaces requested by this activation's native methods.
-    const PEER_INJECTIONS: &'static [PeerDependency] = &[];
-    /// Register every method on `server` under `at`, with its IR and hash,
-    /// and every child under `<at>.<child>`; say its hash at hello.
-    fn serve(self, server: &mut Server, at: &str);
-    /// The same without the hello, for an activation that lives inside
-    /// another `P` on `P`'s thread: `get` finds it there. What `serve` and a
-    /// parent's `held` call.
-    #[doc(hidden)]
-    fn held<P, G>(&self, local: &served::Local<P>, get: G, server: &mut Server, at: &str)
-    where
-        P: Send + 'static,
-        G: for<'a> Fn(&'a P) -> &'a Self + Copy + Send + Sync + 'static;
-}
-
-/// Register an activation on an existing server under its declared namespace.
-/// To choose a different mount path, use [`Serve::serve`].
-#[cfg(not(target_arch = "wasm32"))]
-pub fn serve<A: Serve>(activation: A, server: &mut Server) {
-    activation.serve(server, A::NAME);
-}
-
-/// Serve an activation with the standard listeners and application-specific
-/// grant policy installed before the first connection.
-#[cfg(feature = "tokio")]
-pub fn main_with<A: Serve>(activation: A, configure: impl FnOnce(&mut Server)) -> std::io::Result<()> {
-    let listener = listener::Listener::from_args(std::env::args().skip(1))?;
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-    let _entered = runtime.enter();
-    let mut server = Server::new();
-    serve(activation, &mut server);
-    configure(&mut server);
-    runtime.block_on(listener.serve(std::sync::Arc::new(server)))
-}
 
 /// What the code `#[activation]` writes names. Not for hand-written code.
 #[doc(hidden)]
@@ -191,130 +142,4 @@ pub mod __private {
         fn __plexus_claim(&self, _at: &str) {}
     }
     impl<T: ?Sized> ClaimNone for &T {}
-}
-
-/// Who is calling. A method that takes one is refused to a caller who has
-/// not signed in; `Option<&Caller>` lets anyone call and says who, if known.
-/// It is not a parameter a caller sends.
-#[derive(Debug, Clone)]
-pub struct Caller {
-    principal: std::sync::Arc<str>,
-    via: Option<std::sync::Arc<str>>,
-}
-
-/// The authenticated user supplied to an activation method.
-pub use Caller as User;
-
-impl Caller {
-    pub fn new(principal: impl Into<String>) -> Caller {
-        Caller { principal: std::sync::Arc::from(principal.into()), via: None }
-    }
-    /// The authenticated connection peer, including when it vouches for a user.
-    pub fn peer(&self) -> &str {
-        self.via.as_deref().unwrap_or(&self.principal)
-    }
-
-    /// The signed-in identity: `key:54a9…`, `user:ada@example.com`.
-    pub fn principal(&self) -> &str {
-        &self.principal
-    }
-}
-
-/// Where a method reports how far along it is. Not a parameter, and never
-/// part of the answer.
-pub struct Progress<T>(Box<dyn FnMut(T)>);
-
-impl<T> Progress<T> {
-    pub fn to(sink: impl FnMut(T) + 'static) -> Progress<T> {
-        Progress(Box::new(sink))
-    }
-    pub fn report(&mut self, value: T) {
-        (self.0)(value)
-    }
-}
-
-/// Step aside once, so other calls can run. Works under any executor.
-pub fn yield_now() -> impl Future<Output = ()> {
-    struct Once(bool);
-    impl Future for Once {
-        type Output = ();
-        fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
-            if self.0 {
-                return std::task::Poll::Ready(());
-            }
-            self.0 = true;
-            cx.waker().wake_by_ref();
-            std::task::Poll::Pending
-        }
-    }
-    Once(false)
-}
-
-/// Any activation at all: what a parent holds when it does not know, when it
-/// is compiled, what it will be given (`Box<dyn Activation>`), or knows only
-/// the interface of (`Box<dyn Glazes>`, `trait Glazes: Activation`). Every
-/// call under the place it is held at is passed to it by name, with JSON,
-/// paced as its caller paces it. A [`Remote`] is one: an activation across
-/// a channel, in another process or on another machine.
-pub trait Activation: Send + Sync + 'static {
-    /// Pass a call on: `method` is named below where it is held (`recipes`,
-    /// `_ir`, `shelf.get`).
-    fn pass(&self, method: &str, params: Option<Raw>) -> Passed;
-
-    /// Pass a call with a key group on the mounted activation's segment.
-    /// `keys` is the parsed wire group's original spelling, including the
-    /// brackets. The child decides whether those keys open its context.
-    fn pass_keyed(&self, _keys: &str, _method: &str, _params: Option<Raw>) -> Result<Passed, Failure> {
-        Err(server::failure("invalid-context", "the mounted activation does not accept context keys at its place"))
-    }
-
-    /// Pass a call carrying an input stream. The mounted activation must
-    /// forward input credit and cancellation to be able to accept it.
-    fn pass_with_input(&self, _keys: Option<&str>, _method: &str, _params: Option<Raw>, _input: RawInput) -> Result<Passed, Failure> {
-        Err(server::failure("invalid-params", "the mounted activation cannot forward input"))
-    }
-
-    /// Dispatch a mounted call with its opening caller and optional input.
-    /// Existing mounts retain their service-identity behavior.
-    fn pass_call(&self, keys: Option<&str>, method: &str, params: Option<Raw>, _caller: Option<&Caller>, input: Option<RawInput>) -> Result<Passed, Failure> {
-        match (input, keys) {
-            (Some(input), keys) => self.pass_with_input(keys, method, params, input),
-            (None, Some(keys)) => self.pass_keyed(keys, method, params),
-            (None, None) => Ok(self.pass(method, params)),
-        }
-    }
-
-    /// Every place it serves, with its hash, named under `at`, where it is
-    /// held: what `_tree` lists for it.
-    fn tree(&self, at: &str) -> futures::future::BoxFuture<'static, Result<Vec<Place>, Failure>>;
-}
-
-/// A place something is served at, and its interface hash: one entry of
-/// `_tree`. The hash is `None` when it is not known (a child that cannot
-/// be reached now); a bare name, as plexus-rt's server answers, reads as a
-/// place with none.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
-pub struct Place {
-    pub place: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub hash: Option<String>,
-}
-
-impl<'de> serde::Deserialize<'de> for Place {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Place, D::Error> {
-        #[derive(serde::Deserialize)]
-        #[serde(untagged)]
-        enum Either {
-            Name(String),
-            Place {
-                place: String,
-                #[serde(default)]
-                hash: Option<String>,
-            },
-        }
-        Ok(match Either::deserialize(d)? {
-            Either::Name(place) => Place { place, hash: None },
-            Either::Place { place, hash } => Place { place, hash },
-        })
-    }
 }

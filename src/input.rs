@@ -13,7 +13,9 @@ use futures::task::AtomicWaker;
 use plexus_proto::{Body, CallId, Frame, Numbering};
 
 use crate::channel::Out;
-use crate::{Failure, Raw, TOP_UP, WINDOW, lock, server::failure};
+use crate::credit::{Credit, TOP_UP, WINDOW};
+use crate::failure::failure;
+use crate::{Failure, Raw, lock};
 
 const BYTE_ACK: &str = r#"{"$plexus":{"input":"bytes"}}"#;
 
@@ -302,12 +304,12 @@ pub(crate) enum Source {
 /// are polled only with credit. Closing or cancelling the call drops it.
 pub(crate) struct Upload {
     source: Source,
-    credit: Arc<crate::server::Credit>,
+    credit: Arc<Credit>,
     batch: u32,
 }
 
 impl Upload {
-    pub(crate) fn new(source: Source, credit: Arc<crate::server::Credit>) -> Self {
+    pub(crate) fn new(source: Source, credit: Arc<Credit>) -> Self {
         Self {
             source,
             credit,

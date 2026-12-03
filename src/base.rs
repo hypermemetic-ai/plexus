@@ -1,0 +1,110 @@
+pub(crate) fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Raw octets.
+pub type Bytes = Vec<u8>;
+
+/// Any JSON value, kept as its text. In a body it is the value itself.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Json(pub String);
+
+impl serde::Serialize for Json {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        serde_json::value::RawValue::from_string(self.0.clone()).map_err(serde::ser::Error::custom)?.serialize(s)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Json {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Json, D::Error> {
+        Ok(Json(Box::<serde_json::value::RawValue>::deserialize(d)?.get().to_owned()))
+    }
+}
+
+/// Who is calling. A method that takes one is refused to a caller who has
+/// not signed in; `Option<&Caller>` lets anyone call and says who, if known.
+/// It is not a parameter a caller sends.
+#[derive(Debug, Clone)]
+pub struct Caller {
+    principal: std::sync::Arc<str>,
+    via: Option<std::sync::Arc<str>>,
+}
+
+impl Caller {
+    pub fn new(principal: impl Into<String>) -> Caller {
+        Caller { principal: std::sync::Arc::from(principal.into()), via: None }
+    }
+    pub(crate) fn vouch_for(&self, principal: String) -> Self {
+        Self { principal: principal.into(), via: Some(self.principal.clone()) }
+    }
+
+    /// The authenticated connection peer, including when it vouches for a user.
+    pub fn peer(&self) -> &str {
+        self.via.as_deref().unwrap_or(&self.principal)
+    }
+
+    /// The signed-in identity: `key:54a9…`, `user:ada@example.com`.
+    pub fn principal(&self) -> &str {
+        &self.principal
+    }
+}
+
+/// Where a method reports how far along it is. Not a parameter, and never
+/// part of the answer.
+pub struct Progress<T>(Box<dyn FnMut(T)>);
+
+impl<T> Progress<T> {
+    pub fn to(sink: impl FnMut(T) + 'static) -> Progress<T> {
+        Progress(Box::new(sink))
+    }
+    pub fn report(&mut self, value: T) {
+        (self.0)(value)
+    }
+}
+
+/// Step aside once, so other calls can run. Works under any executor.
+pub fn yield_now() -> impl Future<Output = ()> {
+    struct Once(bool);
+    impl Future for Once {
+        type Output = ();
+        fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+            if self.0 {
+                return std::task::Poll::Ready(());
+            }
+            self.0 = true;
+            cx.waker().wake_by_ref();
+            std::task::Poll::Pending
+        }
+    }
+    Once(false)
+}
+
+/// A place something is served at, and its interface hash: one entry of
+/// `_tree`. The hash is `None` when it is not known (a child that cannot
+/// be reached now); a bare name, as plexus-rt's server answers, reads as a
+/// place with none.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct Place {
+    pub place: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hash: Option<String>,
+}
+
+impl<'de> serde::Deserialize<'de> for Place {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Place, D::Error> {
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum Either {
+            Name(String),
+            Place {
+                place: String,
+                #[serde(default)]
+                hash: Option<String>,
+            },
+        }
+        Ok(match Either::deserialize(d)? {
+            Either::Name(place) => Place { place, hash: None },
+            Either::Place { place, hash } => Place { place, hash },
+        })
+    }
+}

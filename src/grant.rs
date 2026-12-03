@@ -1,8 +1,13 @@
 //! Operator grant declarations. The application supplies the principal, method
 //! and target types, and decides where a resolved grant applies.
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
+#[cfg(feature = "grant-file")]
+use serde::de::DeserializeOwned;
+#[cfg(feature = "grant-file")]
 use serde_json::{Map, Value};
+#[cfg(feature = "grant-file")]
 use std::{collections::HashMap, env, fs, io, path::Path};
+#[cfg(feature = "grant-file")]
 use syn::{
     Ident, LitStr, Token, braced, parenthesized,
     parse::{ParseStream, Parser},
@@ -16,6 +21,7 @@ pub struct Grant<P, M, T> {
     pub target: T,
 }
 
+#[cfg(feature = "grant-file")]
 impl<P: DeserializeOwned, M: DeserializeOwned, T: DeserializeOwned> Grant<P, M, T> {
     /// An unset variable selects the supplied defaults. A configured file
     /// replaces them completely, including when the file is empty.
@@ -77,6 +83,7 @@ impl<P: DeserializeOwned, M: DeserializeOwned, T: DeserializeOwned> Grant<P, M, 
     }
 }
 
+#[cfg(feature = "grant-file")]
 fn fields(
     input: ParseStream,
     top: bool,

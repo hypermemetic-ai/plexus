@@ -18,13 +18,7 @@ use serde::Serialize;
 use crate::channel::{Channel, Out, pump};
 use crate::lock;
 use crate::input::{InputItem, Source, Upload};
-use crate::server::Credit;
-
-/// How many items a stream's caller says it will take before it has taken
-/// any (the open carries one of them).
-pub const WINDOW: u32 = 4096;
-/// How many items it takes before saying so again.
-pub const TOP_UP: u32 = 2048;
+use crate::credit::{Credit, TOP_UP, WINDOW};
 
 /// Why a call gave no answer.
 #[derive(Debug)]

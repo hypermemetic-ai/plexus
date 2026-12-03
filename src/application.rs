@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use futures::future::{BoxFuture, FutureExt, select_all};
 
-use crate::{Activations, Registration, Serve, Server, listener::Listener};
+use crate::server::LiveRoutes;
+use crate::{Activations, Registration, Serve, Server, listener::Listener, serve};
 
 /// Start a single native activation, or build an application from a collection.
 ///
@@ -24,6 +25,18 @@ pub fn main<I: MainInput>(input: I) -> I::Output {
     input.start()
 }
 
+/// Serve an activation with the standard listeners and application-specific
+/// grant policy installed before the first connection.
+pub fn main_with<A: Serve>(activation: A, configure: impl FnOnce(&mut Server)) -> std::io::Result<()> {
+    let listener = Listener::from_args(std::env::args().skip(1))?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let _entered = runtime.enter();
+    let mut server = Server::new();
+    serve(activation, &mut server);
+    configure(&mut server);
+    runtime.block_on(listener.serve(std::sync::Arc::new(server)))
+}
+
 /// The input determines whether [`main`] runs a service or returns an application.
 pub trait MainInput {
     type Output;
@@ -34,7 +47,7 @@ pub trait MainInput {
 impl<A: Serve> MainInput for A {
     type Output = io::Result<()>;
     fn start(self) -> Self::Output {
-        crate::main_with(self, |_| {})
+        main_with(self, |_| {})
     }
 }
 
