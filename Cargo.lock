@@ -736,7 +736,47 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
-name = "plexus"
+name = "plexus-gen"
+version = "0.0.0"
+dependencies = [
+ "plexus-ir-json",
+ "serde_json",
+]
+
+[[package]]
+name = "plexus-ir-json"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
+name = "plexus-macros"
+version = "0.0.0"
+dependencies = [
+ "heck",
+ "plexus-gen",
+ "plexus-ir-json",
+ "proc-macro2",
+ "quote",
+ "serde_json",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "plexus-proto"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "bytestring",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "plexus-rpc"
 version = "0.0.0"
 dependencies = [
  "base64",
@@ -758,46 +798,6 @@ dependencies = [
  "tungstenite",
  "wit-bindgen",
  "zeroize",
-]
-
-[[package]]
-name = "plexus-gen"
-version = "0.0.0"
-dependencies = [
- "plexus-ir",
- "serde_json",
-]
-
-[[package]]
-name = "plexus-ir"
-version = "0.0.0"
-dependencies = [
- "serde",
- "serde_json",
- "sha2",
-]
-
-[[package]]
-name = "plexus-macros"
-version = "0.0.0"
-dependencies = [
- "heck",
- "plexus-gen",
- "plexus-ir",
- "proc-macro2",
- "quote",
- "serde_json",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "plexus-proto"
-version = "0.0.0"
-dependencies = [
- "bytes",
- "bytestring",
- "serde",
- "serde_json",
 ]
 
 [[package]]

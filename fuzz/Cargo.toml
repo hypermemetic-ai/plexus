@@ -8,7 +8,7 @@ edition = "2024"
 cargo-fuzz = true
 
 [dependencies]
-plexus = { path = "..", features = ["tokio"] }
+plexus-rpc = { path = "..", features = ["tokio"] }
 arbitrary = { version = "1", features = ["derive"] }
 bytes = "1"
 futures = "0.3"

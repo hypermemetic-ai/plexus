@@ -318,30 +318,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
-name = "plexus"
-version = "0.0.0"
-dependencies = [
- "bytes",
- "futures",
- "plexus-macros",
- "plexus-proto",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2",
- "wit-bindgen",
-]
-
-[[package]]
 name = "plexus-gen"
 version = "0.0.0"
 dependencies = [
- "plexus-ir",
+ "plexus-ir-json",
  "serde_json",
 ]
 
 [[package]]
-name = "plexus-ir"
+name = "plexus-ir-json"
 version = "0.0.0"
 dependencies = [
  "serde",
@@ -355,7 +340,7 @@ version = "0.0.0"
 dependencies = [
  "heck",
  "plexus-gen",
- "plexus-ir",
+ "plexus-ir-json",
  "proc-macro2",
  "quote",
  "serde_json",
@@ -366,7 +351,7 @@ dependencies = [
 name = "plexus-permissions"
 version = "0.1.0"
 dependencies = [
- "plexus",
+ "plexus-rpc",
  "serde_json",
  "tokio",
 ]
@@ -379,6 +364,21 @@ dependencies = [
  "bytestring",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "plexus-rpc"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "futures",
+ "plexus-macros",
+ "plexus-proto",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "wit-bindgen",
 ]
 
 [[package]]

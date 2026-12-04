@@ -1,10 +1,13 @@
 [package]
-name = "plexus"
+name = "plexus-rpc"
 description = "The one crate a Plexus activation depends on: the attribute, the types a method's signature names, and the runtime that serves and calls over any channel."
 edition = "2024"
 version = "0.0.0"
 license = "MIT"
 publish = false
+
+[lib]
+name = "plexus"
 
 [features]
 # Off by default: a component (wasm32, no tokio) builds the core alone.
