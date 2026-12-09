@@ -54,13 +54,25 @@ impl Caller {
         self.via.as_deref().unwrap_or(&self.principal)
     }
 
+    /// Whether a trusted forwarder vouched for this caller, rather than the
+    /// connection having been admitted as it. A forwarded caller's session
+    /// is whatever the forwarder sent, or none: a policy that reads a
+    /// session's limit decides what a forwarded caller with no session
+    /// holds, and [`Server::require_forwarded_session`](crate::Server::require_forwarded_session)
+    /// refuses such a call before any policy is asked.
+    pub fn forwarded(&self) -> bool {
+        self.via.is_some()
+    }
+
     /// The signed-in identity: `key:54a9…`, `user:ada@example.com`.
     pub fn principal(&self) -> &str {
         &self.principal
     }
 
     /// The session this caller signed in as, when the connection was
-    /// admitted under one. A trusted forwarder carries it with the principal.
+    /// admitted under one. A trusted forwarder carries it with the principal;
+    /// for a forwarded caller it is the forwarder's word, checked only where
+    /// the receiver set [`Server::require_forwarded_session`](crate::Server::require_forwarded_session).
     pub fn session(&self) -> Option<&str> {
         self.session.as_deref()
     }

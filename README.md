@@ -251,6 +251,17 @@ checked for the asserted principal. `caller.peer()` identifies the direct
 peer. This gives the peer authority to assert users on the configured
 methods. A direct `Remote::wss` continues to use the service identity.
 
+The body also carries `session`, the id of the session the caller signed in
+as, when it has one (`Caller::session()`). By default it is optional and is
+the forwarder's word. A receiver whose policy limits a caller by its session,
+or ends what a caller holds when its session ends, calls
+`require_forwarded_session(|principal, session| …)`: every forwarded call
+must then name a session, the function says whether it is a standing session
+of that principal, and anything else is refused `forbidden` before the grant
+is checked. The function is the application's (a lookup in its own session
+store); the runtime names no sessions package. `caller.forwarded()` tells a
+policy that a forwarder vouched for the caller.
+
 ### Loading resource grants at startup
 
 Enable the `grant-file` feature on your `plexus` dependency to use the loader.

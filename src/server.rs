@@ -192,6 +192,24 @@ impl Server {
         self.grants.trust(peer, address);
     }
 
+    /// Require every forwarded call to name a session of the caller it is
+    /// forwarded for. `names(principal, session)` is the application's own
+    /// answer to "is this a standing session of this principal?"; the
+    /// runtime keeps no sessions and reads neither string.
+    ///
+    /// Once set, a call a trusted forwarder sends with a principal and no
+    /// session id is refused `forbidden`, and so is one whose session id
+    /// `names` does not accept for that principal. Without it a forwarded
+    /// caller's session is optional and is the forwarder's word alone, so a
+    /// policy that limits a caller by its session cannot tell a caller who
+    /// has none from one whose id was dropped on the way. It is asked at
+    /// every open, before the method's grant is checked. Calls on a
+    /// connection this server admitted itself are not forwarded and are not
+    /// asked about.
+    pub fn require_forwarded_session(&mut self, names: impl Fn(&str, &str) -> bool + Send + Sync + 'static) {
+        self.grants.require_session(names);
+    }
+
     #[doc(hidden)]
     pub fn require_grant(&mut self, address: String, grant: &'static str, roles: &'static [&'static str]) {
         self.methods.get_mut(&address).expect("register the method before its grant").grant = Some((grant, roles));

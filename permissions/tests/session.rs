@@ -80,18 +80,40 @@ fn studio() -> Studio {
     server.authorize_grants(move |caller, grant, roles| {
         let held = caller.principal() == "user:ada" && roles.contains(&"potter");
         let under_the_ceiling = match caller.session() {
-            // A caller with no session (an agent's key) has no ceiling.
+            // A forwarded caller with no session is one whose session was not
+            // carried: its ceiling is unknown, so it holds nothing.
+            None if caller.forwarded() => false,
+            // A caller this studio admitted itself with no session (an
+            // agent's key) has no ceiling.
             None => true,
-            // A session that has ended holds nothing.
-            Some(id) => table.get(id).is_some_and(|session| match session.ceiling {
-                None => true,
-                Some(only) => only.iter().any(|g| g == grant),
+            // A session that has ended holds nothing, and neither does one
+            // that is somebody else's.
+            Some(id) => table.get(id).is_some_and(|session| {
+                session.principal == caller.principal()
+                    && match session.ceiling {
+                        None => true,
+                        Some(only) => only.iter().any(|g| g == grant),
+                    }
             }),
         };
         held && under_the_ceiling
     });
+    // The runtime refuses a forwarded call that names no session, or a
+    // session that is not its principal's, before the policy above is asked:
+    // the lookup is this application's, in its own store.
+    let table = sessions.clone();
+    server.require_forwarded_session(move |principal, session| {
+        table.get(session).is_some_and(|standing| standing.principal == principal)
+    });
+    // The page's own service forwards its callers to the kiln.
+    for method in ["kiln.cone", "kiln.fire", "kiln.heat"] {
+        server.trust_forwarder(FRONT, method);
+    }
     Studio { server: Arc::new(server), sessions, reading }
 }
+
+/// The service trusted to forward its callers.
+const FRONT: &str = "service:front";
 
 impl Studio {
     /// What a door does with a presented token: the session's principal,
@@ -212,6 +234,72 @@ async fn a_caller_with_no_session_follows_until_it_stops_listening() {
         heat.next().await.unwrap().unwrap();
     }
     drop(heat);
+    studio.settles_at(0).await;
+}
+
+/// What a forwarder sends for a caller: the call, as that principal, named
+/// as that session when one is given.
+fn forwarded(method: &str, principal: &str, session: Option<&str>) -> serde_json::Value {
+    match session {
+        Some(id) => json!({"method": method, "principal": principal, "session": id}),
+        None => json!({"method": method, "principal": principal}),
+    }
+}
+
+#[tokio::test]
+async fn a_hop_that_drops_the_session_id_is_refused() {
+    let studio = studio();
+    let pass = studio.sessions.mint("user:ada", HOUR, ceiling(&["kiln.cone"])).unwrap();
+    let front = studio.connect(Caller::new(FRONT));
+
+    // The forwarder carries the id: the pass runs what its ceiling names and no more.
+    assert_eq!(front.call("_as", forwarded("kiln.cone", "user:ada", Some(&pass.id))).await.unwrap().get(), "6");
+    assert_eq!(front.call("_as", forwarded("kiln.fire", "user:ada", Some(&pass.id))).await.unwrap_err().code(), Some("forbidden"));
+
+    // The same calls with the id dropped on the way: no ceiling was read, so nothing is decided.
+    for method in ["kiln.fire", "kiln.cone"] {
+        let dropped = front.call("_as", forwarded(method, "user:ada", None)).await;
+        assert_eq!(dropped.unwrap_err().code(), Some("forbidden"), "{method} ran for a forwarded caller with no session");
+    }
+    // A stream with no session to end with is not opened.
+    assert!(front.stream("_as", forwarded("kiln.heat", "user:ada", None)).unwrap().next().await.unwrap().is_err());
+    studio.settles_at(0).await;
+
+    // A caller the studio admitted itself, with no session, is as it was.
+    let agent = studio.connect(Caller::new("user:ada"));
+    assert_eq!(agent.call("kiln.fire", ()).await.unwrap().get(), "\"firing\"");
+}
+
+#[tokio::test]
+async fn a_forwarded_session_that_is_not_the_principals_is_refused() {
+    let studio = studio();
+    let pass = studio.sessions.mint("user:ada", HOUR, ceiling(&["kiln.cone"])).unwrap();
+    let other = studio.sessions.mint("user:bob", HOUR, None).unwrap();
+    let front = studio.connect(Caller::new(FRONT));
+
+    // Ada, paired with a session of bob's that has no ceiling.
+    let paired = front.call("_as", forwarded("kiln.fire", "user:ada", Some(&other.id))).await;
+    assert_eq!(paired.unwrap_err().code(), Some("forbidden"), "ada ran past her ceiling under bob's session");
+    assert!(front.stream("_as", forwarded("kiln.heat", "user:ada", Some(&other.id))).unwrap().next().await.unwrap().is_err());
+    // A session nobody holds, and one that has ended.
+    assert_eq!(front.call("_as", forwarded("kiln.cone", "user:ada", Some("no-such-session"))).await.unwrap_err().code(), Some("forbidden"));
+    studio.sessions.end(&pass.id).unwrap();
+    assert_eq!(front.call("_as", forwarded("kiln.cone", "user:ada", Some(&pass.id))).await.unwrap_err().code(), Some("forbidden"));
+
+    // Her own session, whole, runs it.
+    let whole = studio.sessions.mint("user:ada", HOUR, None).unwrap();
+    assert_eq!(front.call("_as", forwarded("kiln.fire", "user:ada", Some(&whole.id))).await.unwrap().get(), "\"firing\"");
+}
+
+#[tokio::test]
+async fn a_forwarded_stream_ends_with_the_session_it_was_forwarded_under() {
+    let studio = studio();
+    let minted = studio.sessions.mint("user:ada", HOUR, None).unwrap();
+    let front = studio.connect(Caller::new(FRONT));
+    let mut heat = front.stream("_as", forwarded("kiln.heat", "user:ada", Some(&minted.id))).unwrap();
+    heat.next().await.unwrap().unwrap();
+    studio.sessions.end(&minted.id).unwrap();
+    tokio::time::timeout(SECOND, async { while heat.next().await.is_some() {} }).await.expect("ended within a second");
     studio.settles_at(0).await;
 }
 
