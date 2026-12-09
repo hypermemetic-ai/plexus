@@ -27,7 +27,6 @@ use std::{
     collections::HashMap,
     future::Future,
     io,
-    path::Path,
     pin::Pin,
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
@@ -58,8 +57,6 @@ struct Shared {
     hand: mpsc::UnboundedSender<Link>,
     /// A member's sessions go to its `peer` transport when one was made.
     routes: Mutex<HashMap<String, mpsc::UnboundedSender<Link>>>,
-    /// The attached connection's serving loop: told of a removal.
-    removed: Mutex<Option<mpsc::UnboundedSender<[u8; 32]>>>,
 }
 
 /// `Machine::open`'s door loop, stopped with the last clone of the machine.
@@ -82,13 +79,12 @@ pub struct Machine {
 }
 
 impl Machine {
-    /// The machine over `dir`, which holds its group (`State::create`),
-    /// reaching the relay's door at `door_url` (pinned `relay_pin`) as `me`,
+    /// The machine over `state` (`State::open`), reaching the relay's door at `door_url` (pinned `relay_pin`) as `me`,
     /// the destination `destination` that `user` accepted. Its door loop
     /// runs at once, in the current tokio runtime, dialing again after a loss
     /// (150 ms, doubling to 5 s), until the last clone is dropped.
     pub fn open(
-        dir: &Path,
+        state: State,
         door_url: &str,
         relay_pin: &str,
         me: &Identity,
@@ -102,7 +98,7 @@ impl Machine {
                 "expected a person and an addressable destination name",
             ));
         }
-        let machine = Machine::new(State::open(dir)?)?;
+        let machine = Machine::new(state)?;
         let door = DoorLoop {
             shared: machine.shared.clone(),
             dial,
@@ -118,8 +114,9 @@ impl Machine {
     /// one connection to a relay. `Machine::open` is this with the door.
     pub fn new(state: State) -> io::Result<Machine> {
         let me = state.signature_key();
-        let committer = state.members()?.first().cloned();
-        if committer.is_none_or(|c| c.signature_key != me) {
+        // No group yet is a machine not paired: its owner's `Entries` pairs it.
+        let committer = state.members().ok().map(|m| m.first().cloned());
+        if committer.is_some_and(|c| c.is_none_or(|c| c.signature_key != me)) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "this group's committer is another key: a machine creates its group",
@@ -133,7 +130,6 @@ impl Machine {
                 accepted: tokio::sync::Mutex::new(accepted),
                 hand,
                 routes: Mutex::default(),
-                removed: Mutex::default(),
             }),
             runner: Arc::default(),
         })
@@ -180,12 +176,9 @@ impl Machine {
     /// Remove a member from the group: the commit is kept, then posted to
     /// the outbox before anything sealed after it, and the member's sessions
     /// end. A record it sealed before the removal is dropped when it comes.
+    /// (`State::with` / `update` doing the same is followed the same way.)
     pub fn remove(&self, identity: &[u8], key: &[u8; 32]) -> io::Result<()> {
-        self.shared.state.update(|ep| ep.remove(identity, key))?;
-        if let Some(tell) = &*self.shared.removed.lock().unwrap() {
-            let _ = tell.send(*key);
-        }
-        Ok(())
+        self.shared.state.update(|ep| ep.remove(identity, key)).map(drop)
     }
 
     /// One connection to a relay: its inbox's deliveries go in through the
@@ -194,8 +187,6 @@ impl Machine {
     /// (it is dropped, or the door fails) ends every session it carried.
     pub fn attach(&self, door: impl Door) -> Attachment {
         let (deliver, incoming) = mpsc::unbounded_channel();
-        let (tell, removed) = mpsc::unbounded_channel();
-        *self.shared.removed.lock().unwrap() = Some(tell);
         let serving = Serving {
             out: Out {
                 shared: self.shared.clone(),
@@ -209,7 +200,7 @@ impl Machine {
                 active: Arc::default(),
                 deliver,
             },
-            task: tokio::spawn(serving.run(incoming, removed)),
+            task: tokio::spawn(serving.run(incoming)),
         }
     }
 }
@@ -302,7 +293,7 @@ impl LocalInbox for Inbox {
                         .map_err(|_| InboxError::CouldNotKeep)?;
                     Ok(offset)
                 }
-                Received::Kept | Received::Refused | Received::Committed => Ok(offset),
+                Received::Kept | Received::Other | Received::Committed => Ok(offset),
             }
         })
     }
@@ -329,7 +320,6 @@ impl Serving {
     async fn run(
         mut self,
         mut incoming: mpsc::UnboundedReceiver<Delivery>,
-        mut removed: mpsc::UnboundedReceiver<[u8; 32]>,
     ) -> io::Result<()> {
         loop {
             tokio::select! {
@@ -344,9 +334,11 @@ impl Serving {
                     }
                     Some(Delivery::Kept(offset, opened)) => self.kept(offset, opened).await?,
                 },
-                Some(key) = removed.recv() => {
+                // Something was queued (a commit, a Welcome, a reply): it is
+                // posted, and a member the roster no longer lists loses its sessions.
+                () = self.out.shared.state.queued() => {
                     self.out.flush_commits().await?;
-                    self.end_member(&key).await?;
+                    self.end_departed().await?;
                 }
                 (id, chunk) = next_chunk(&mut self.sessions) => match chunk {
                     Ok(record) => {
@@ -365,6 +357,20 @@ impl Serving {
     async fn end(&mut self, id: &Id) -> io::Result<()> {
         self.sessions.remove(id);
         self.out.retire(id).await
+    }
+
+    async fn end_departed(&mut self) -> io::Result<()> {
+        let members = self.out.shared.state.members().unwrap_or_default();
+        let gone: Vec<Id> = self
+            .sessions
+            .iter()
+            .filter(|(_, live)| !members.contains(&live.member))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in gone {
+            self.end(&id).await?;
+        }
+        Ok(())
     }
 
     async fn end_member(&mut self, key: &[u8; 32]) -> io::Result<()> {
@@ -477,10 +483,11 @@ impl Out {
         self.door.post(sealed).await
     }
 
+    /// Post everything queued, in order, each removed once its post answered.
     async fn flush_commits(&self) -> io::Result<()> {
-        while let Some(commit) = self.shared.state.next_commit()? {
-            self.door.post(commit.clone()).await?;
-            self.shared.state.posted(&commit)?;
+        while let Some((seq, bytes)) = self.shared.state.next_queued()? {
+            self.door.post(bytes).await?;
+            self.shared.state.posted(seq)?;
         }
         Ok(())
     }

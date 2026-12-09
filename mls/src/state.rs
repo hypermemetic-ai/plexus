@@ -1,23 +1,37 @@
-//! A joined group and the cursor of the log this end reads, kept together in
-//! one SQLite file, `DIR/mls.db`: a record is opened, and the group's advanced
+//! A group and the cursor of the log this end reads, kept together in one
+//! SQLite file, `DIR/mls.db`: a record is opened, and the group's advanced
 //! state and the cursor committed in one transaction, before anything opened
 //! from it goes on. A redelivered offset or a replayed ciphertext therefore
 //! never goes on twice.
-use crate::wire::Id;
-use plexus_mls_endpoint::{Endpoint, EndpointError, Opened, OutgoingKind};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+//!
+//! The file also holds what waits to be posted — a commit, a Welcome, an
+//! owner's reply — in one ordered queue, and the machine's live session IDs.
+//! Its owner (the daemon) may keep tables of its own in it, changed in the
+//! same transactions ([`Keep::transaction`]). One process holds a data
+//! directory at a time: `DIR/lock`.
+use crate::wire::{self, Id};
+use plexus_mls_endpoint::{Endpoint, EndpointError, Member, OutgoingKind};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::{
+    fs::File,
     io,
     path::Path,
     sync::{Mutex, MutexGuard},
+    time::{Duration, Instant},
 };
 
 const FILE: &str = "mls.db";
+const LOCK: &str = "lock";
+/// How long `State::open` waits for another process to let go of `dir`.
+pub const OPEN_WAIT: Duration = Duration::from_secs(10);
 
-/// One end's group state, in a data directory of its own. One process reads
-/// a data directory at a time.
+/// One end's group state, in a data directory of its own.
 pub struct State {
     inner: Mutex<Inner>,
+    entries: Option<Box<dyn Entries>>,
+    /// Woken when something is queued to post.
+    queued: tokio::sync::Notify,
+    _lock: File,
 }
 
 struct Inner {
@@ -27,19 +41,91 @@ struct Inner {
     endpoint: Endpoint,
 }
 
+/// An inbox entry that is not a channel record, as its owner is handed it.
+pub enum Entry<'a> {
+    /// It opened as an application message from a current member other
+    /// than this end, and is not a channel record: the text API's.
+    Opened { plaintext: &'a [u8], sender: &'a Member },
+    /// It did not open: not MLS (a pairing request, `RLP1…`), a replay, or
+    /// anything else the relay put there.
+    Sealed(&'a [u8]),
+}
+
+/// The owner's part of taking inbox entries. Called inside the transaction
+/// that keeps the entry's offset: what it changes through `Keep` commits
+/// with the cursor, or (on an `Err`) nothing does and the relay delivers the
+/// entry again. A redelivered offset is never handed twice.
+pub trait Entries: Send + Sync + 'static {
+    fn entry(&self, keep: &mut Keep<'_>, offset: u64, entry: Entry<'_>) -> io::Result<()>;
+}
+
+/// One transaction of the state: the group, the file, and the queue.
+pub struct Keep<'a> {
+    endpoint: &'a mut Endpoint,
+    tx: &'a Transaction<'a>,
+    queued: bool,
+}
+
+impl Keep<'_> {
+    /// The group. A commit or Welcome it queues (`add`, `remove`,
+    /// `invite_destination`) is posted in order with everything else.
+    pub fn endpoint(&mut self) -> &mut Endpoint {
+        self.endpoint
+    }
+
+    /// The transaction, for the owner's own tables in `mls.db`.
+    pub fn transaction(&self) -> &Transaction<'_> {
+        self.tx
+    }
+
+    /// Seal `plaintext` and queue it to post, after anything queued before.
+    pub fn seal(&mut self, plaintext: &[u8]) -> io::Result<()> {
+        self.drain()?;
+        let sealed = self.endpoint.seal(plaintext).map_err(mls)?;
+        self.endpoint.acknowledge(&sealed).map_err(mls)?;
+        self.post(&sealed)
+    }
+
+    /// Queue bytes to post as they are, after anything queued before.
+    pub fn post(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.drain()?;
+        self.tx
+            .execute("INSERT INTO outgoing(bytes) VALUES(?1)", [bytes])
+            .map_err(storage)?;
+        self.queued = true;
+        Ok(())
+    }
+
+    /// Move the endpoint's own queue (commits and Welcomes) into the
+    /// outgoing queue, in order. An application message left there was never
+    /// posted by this crate: dropped.
+    fn drain(&mut self) -> io::Result<()> {
+        while let Some(out) = self.endpoint.next_outgoing().cloned() {
+            if out.kind != OutgoingKind::Application {
+                self.tx
+                    .execute("INSERT INTO outgoing(bytes) VALUES(?1)", [&out.bytes])
+                    .map_err(storage)?;
+                self.queued = true;
+            }
+            self.endpoint.acknowledge(&out.bytes).map_err(mls)?;
+        }
+        Ok(())
+    }
+}
+
 /// What became of one entry of the log this end reads.
 pub(crate) enum Received {
     /// At or below the cursor: already kept, nothing goes on.
     Kept,
     /// Not the next offset.
     Unexpected,
-    /// An application message, opened; the cursor is at its offset.
-    Opened(Opened),
+    /// A channel record, opened; the cursor is at its offset.
+    Opened(plexus_mls_endpoint::Opened),
     /// A commit from the group's committer, applied (an opening end only).
     Committed,
-    /// Neither: refused by MLS, a replay, this end's own, a Welcome for
-    /// someone else. The cursor passed it; nothing goes on.
-    Refused,
+    /// None of these: passed to the owner, or passed over. The cursor
+    /// passed it.
+    Other,
 }
 
 fn storage(error: impl std::fmt::Display) -> io::Error {
@@ -50,12 +136,41 @@ fn mls(error: EndpointError) -> io::Error {
     io::Error::other(format!("MLS: {error}"))
 }
 
-fn open_db(dir: &Path) -> io::Result<Connection> {
+/// Hold `dir` for this process, waiting up to `wait` for another to let go.
+fn hold(dir: &Path, wait: Duration) -> io::Result<File> {
     let mut dirs = std::fs::DirBuilder::new();
     dirs.recursive(true);
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut dirs, 0o700);
     dirs.create(dir)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(false).read(true).write(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let file = options.open(dir.join(LOCK))?;
+    let until = Instant::now() + wait;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) if Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "{} is held by another process (waited {:?})",
+                        dir.display(),
+                        wait
+                    ),
+                ));
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(e),
+        }
+    }
+}
+
+fn open_db(dir: &Path) -> io::Result<Connection> {
     let file = dir.join(FILE);
     let mut options = std::fs::OpenOptions::new();
     options.create(true).truncate(false).read(true).write(true);
@@ -69,7 +184,8 @@ fn open_db(dir: &Path) -> io::Result<Connection> {
              id INTEGER PRIMARY KEY CHECK(id=1), endpoint BLOB NOT NULL,
              position INTEGER NOT NULL, admission INTEGER
          );
-         CREATE TABLE IF NOT EXISTS sessions (id BLOB PRIMARY KEY, ended BLOB);",
+         CREATE TABLE IF NOT EXISTS sessions (id BLOB PRIMARY KEY, ended BLOB);
+         CREATE TABLE IF NOT EXISTS outgoing (seq INTEGER PRIMARY KEY AUTOINCREMENT, bytes BLOB NOT NULL);",
     )
     .map_err(storage)?;
     Ok(db)
@@ -90,19 +206,36 @@ fn position_of(db: &Connection) -> io::Result<u64> {
 }
 
 impl State {
-    /// Keep `endpoint`, which has joined (or, for a machine, created) its
-    /// group, in `dir`: the last step of an enrolment, which is not this
-    /// crate's. Refused if `dir` already holds a group.
+    /// Keep `endpoint` in `dir`: the last step of an enrolment, which is not
+    /// this crate's. A member's has joined its group; a machine's has
+    /// created it, or has none yet (it is paired through its inbox, by its
+    /// owner's `Entries`). Refused if `dir` already holds one.
     pub fn create(dir: &Path, endpoint: &Endpoint) -> io::Result<State> {
-        endpoint.members().map_err(|_| no_group())?;
+        Self::import(dir, &endpoint.snapshot().map_err(mls)?, None, 0)
+    }
+
+    /// Keep a group another store held: `snapshot` is `Endpoint::snapshot`'s
+    /// bytes (a local relay's `pairing.state`), `position` the last inbox
+    /// offset that store kept, for the relay's `admission` when it knew it.
+    /// The group keeps its members: nobody pairs again. Refused if `dir`
+    /// already holds one.
+    pub fn import(
+        dir: &Path,
+        snapshot: &[u8],
+        admission: Option<u64>,
+        position: u64,
+    ) -> io::Result<State> {
+        let lock = hold(dir, OPEN_WAIT)?;
+        Endpoint::restore(snapshot).map_err(mls)?;
         let mut db = open_db(dir)?;
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage)?;
         let made = tx
             .execute(
-                "INSERT INTO mls(id,endpoint,position) VALUES(1,?1,0) ON CONFLICT(id) DO NOTHING",
-                [endpoint.snapshot().map_err(mls)?],
+                "INSERT INTO mls(id,endpoint,position,admission) VALUES(1,?1,?2,?3)
+                 ON CONFLICT(id) DO NOTHING",
+                params![snapshot, position as i64, admission.map(|a| a as i64)],
             )
             .map_err(storage)?;
         if made == 0 {
@@ -113,43 +246,78 @@ impl State {
         }
         tx.commit().map_err(storage)?;
         drop(db);
-        Self::open(dir)
+        Self::opened(dir, lock)
     }
 
-    /// The group an enrolment left in `dir`. Refused, with the reason, when
-    /// there is none or it holds no joined group.
+    /// The group an enrolment left in `dir`, held for this process: a second
+    /// opener waits up to [`OPEN_WAIT`], then is refused `TimedOut`. Refused
+    /// `NotFound` when `dir` holds none.
     pub fn open(dir: &Path) -> io::Result<State> {
+        Self::open_within(dir, OPEN_WAIT)
+    }
+
+    /// `open`, waiting up to `wait` for another process to let go of `dir`.
+    pub fn open_within(dir: &Path, wait: Duration) -> io::Result<State> {
         if !dir.join(FILE).exists() {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("{} holds no group: enrol this end first", dir.display()),
             ));
         }
+        Self::opened(dir, hold(dir, wait)?)
+    }
+
+    fn opened(dir: &Path, lock: File) -> io::Result<State> {
         let db = open_db(dir)?;
-        let endpoint = load(&db)?.ok_or_else(no_group)?;
-        endpoint.members().map_err(|_| no_group())?;
-        Ok(State {
+        let endpoint = load(&db)?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{} holds no group: enrol this end first", dir.display()),
+            )
+        })?;
+        let state = State {
             inner: Mutex::new(Inner { db, endpoint }),
-        })
+            entries: None,
+            queued: tokio::sync::Notify::new(),
+            _lock: lock,
+        };
+        // Anything the endpoint queued before it was kept here is posted.
+        state.with(|_| Ok(()))?;
+        Ok(state)
+    }
+
+    /// Hand every inbox entry that is not a channel record to `entries`.
+    pub fn with_entries(mut self, entries: impl Entries) -> State {
+        self.entries = Some(Box::new(entries));
+        self
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Change the group — an enrolment, a removal — and keep it, in one
+    /// Change the group, the owner's tables or the queue, in one
     /// transaction. On a failure nothing is kept and the state is as it was.
+    pub fn with<T>(&self, change: impl FnOnce(&mut Keep<'_>) -> io::Result<T>) -> io::Result<T> {
+        let (output, queued) = self.lock().write(change, |_, _| Ok(()))?;
+        if queued {
+            self.queued.notify_one();
+        }
+        Ok(output)
+    }
+
+    /// Change the group (an enrolment, a removal) and keep it.
     pub fn update<T>(
         &self,
         change: impl FnOnce(&mut Endpoint) -> Result<T, EndpointError>,
     ) -> io::Result<T> {
-        let mut inner = self.lock();
-        inner.write(|endpoint| change(endpoint).map_err(mls), |_, _| Ok(()))
+        self.with(|keep| change(keep.endpoint()).map_err(mls))
     }
 
     /// The group's current roster, this end's own leaf and the committer's
     /// included, in leaf order: the committer (a machine) is the first.
-    pub fn members(&self) -> io::Result<Vec<plexus_mls_endpoint::Member>> {
+    /// `Err` when there is no group yet.
+    pub fn members(&self) -> io::Result<Vec<Member>> {
         self.lock().endpoint.members().map_err(mls)
     }
 
@@ -163,49 +331,54 @@ impl State {
         position_of(&self.lock().db)
     }
 
-    /// Seal `plaintext` and keep the advanced ratchet before it is posted.
-    /// The message is never in the endpoint's outgoing queue: an application
-    /// message is posted once, by its session, or not at all.
-    /// `WouldBlock` while a commit waits in the queue: it is posted first.
+    pub(crate) async fn queued(&self) {
+        self.queued.notified().await
+    }
+
+    /// Seal a channel record and keep the advanced ratchet before it is
+    /// posted; it is posted once, by its session, or not at all.
+    /// `WouldBlock` while anything waits in the queue: that is posted first,
+    /// so nothing sealed after a commit reaches the log before it.
     pub(crate) fn seal(&self, plaintext: &[u8]) -> io::Result<Vec<u8>> {
         let mut inner = self.lock();
-        if inner.endpoint.next_outgoing().is_some() {
-            return Err(commit_waits());
+        if inner.waiting()? {
+            return Err(queue_waits());
         }
-        inner.write(
-            |ep| {
-                let sealed = ep.seal(plaintext).map_err(mls)?;
-                ep.acknowledge(&sealed).map_err(mls)?;
-                Ok(sealed)
-            },
-            |_, _| Ok(()),
-        )
+        inner
+            .write(
+                |keep| {
+                    let sealed = keep.endpoint.seal(plaintext).map_err(mls)?;
+                    keep.endpoint.acknowledge(&sealed).map_err(mls)?;
+                    Ok(sealed)
+                },
+                |_, _| Ok(()),
+            )
+            .map(|(sealed, _)| sealed)
     }
 
-    /// The head of the group's outgoing queue, when it is a commit or a
-    /// Welcome (an enrolment's or a removal's), for the machine to post; an
-    /// application message left there by another holder of the group is
-    /// dropped, never sent.
-    pub(crate) fn next_commit(&self) -> io::Result<Option<Vec<u8>>> {
-        loop {
-            let head = self.lock().endpoint.next_outgoing().cloned();
-            match head {
-                None => return Ok(None),
-                Some(out) if out.kind == OutgoingKind::Application => {
-                    self.update(|ep| ep.acknowledge(&out.bytes))?;
-                }
-                Some(out) => return Ok(Some(out.bytes)),
-            }
-        }
+    /// The head of the queue: its place and its bytes.
+    pub(crate) fn next_queued(&self) -> io::Result<Option<(i64, Vec<u8>)>> {
+        self.lock()
+            .db
+            .query_row("SELECT seq,bytes FROM outgoing ORDER BY seq LIMIT 1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()
+            .map_err(storage)
     }
 
-    /// `bytes`, the head of the outgoing queue, has been posted.
-    pub(crate) fn posted(&self, bytes: &[u8]) -> io::Result<()> {
-        self.update(|ep| ep.acknowledge(bytes))
+    /// The head of the queue has been posted.
+    pub(crate) fn posted(&self, seq: i64) -> io::Result<()> {
+        self.lock()
+            .db
+            .execute("DELETE FROM outgoing WHERE seq=?1", [seq])
+            .map(drop)
+            .map_err(storage)
     }
 
     /// Take the entry at `offset`: open it (or, when `commits`, apply it as
-    /// the committer's commit) and keep the group and the cursor together.
+    /// the committer's commit), hand anything else to the owner, and keep the
+    /// group, the owner's changes and the cursor together.
     pub(crate) fn receive(&self, offset: u64, sealed: &[u8], commits: bool) -> io::Result<Received> {
         let mut inner = self.lock();
         let position = position_of(&inner.db)?;
@@ -215,22 +388,56 @@ impl State {
         if offset != position + 1 {
             return Ok(Received::Unexpected);
         }
-        inner.write(
-            |endpoint| {
+        let entries = self.entries.as_deref();
+        let (received, queued) = inner.write(
+            |keep| {
                 // Staged in the endpoint: a refusal changes nothing in it.
-                Ok(match endpoint.open_from_at(sealed, offset) {
-                    Ok(opened) => Received::Opened(opened),
-                    Err(_) if commits && endpoint.apply_commit_at(sealed, offset).is_ok() => {
-                        Received::Committed
+                let me = keep.endpoint.signature_key();
+                match keep.endpoint.open_from_at(sealed, offset) {
+                    Ok(opened) if opened.plaintext.starts_with(wire::PREFIX) => {
+                        Ok(Received::Opened(opened))
                     }
-                    Err(_) => Received::Refused,
-                })
+                    Ok(opened) => {
+                        let current = keep
+                            .endpoint
+                            .members()
+                            .is_ok_and(|m| m.contains(&opened.sender));
+                        if let Some(entries) = entries
+                            && current
+                            && opened.sender.signature_key != me
+                        {
+                            entries.entry(
+                                keep,
+                                offset,
+                                Entry::Opened {
+                                    plaintext: &opened.plaintext,
+                                    sender: &opened.sender,
+                                },
+                            )?;
+                        }
+                        Ok(Received::Other)
+                    }
+                    Err(_) if commits && keep.endpoint.apply_commit_at(sealed, offset).is_ok() => {
+                        Ok(Received::Committed)
+                    }
+                    Err(_) => {
+                        if let Some(entries) = entries {
+                            entries.entry(keep, offset, Entry::Sealed(sealed))?;
+                        }
+                        Ok(Received::Other)
+                    }
+                }
             },
             |tx, _| {
                 tx.execute("UPDATE mls SET position=?1 WHERE id=1", [offset as i64])
                     .map(drop)
             },
-        )
+        )?;
+        drop(inner);
+        if queued {
+            self.queued.notify_one();
+        }
+        Ok(received)
     }
 
     /// The entries through `first - 1` are gone (the relay's retention): the
@@ -290,14 +497,15 @@ impl State {
         match row {
             None => Ok(None),
             Some(Some(sealed)) => Ok(Some(sealed)),
-            Some(None) if inner.endpoint.next_outgoing().is_some() => Err(commit_waits()),
+            Some(None) if inner.waiting()? => Err(queue_waits()),
             Some(None) => inner
                 .write(
-                    |endpoint| {
-                        let sealed = endpoint
-                            .seal(&crate::wire::envelope(crate::wire::ENDED, id, &[]))
+                    |keep| {
+                        let sealed = keep
+                            .endpoint
+                            .seal(&wire::envelope(wire::ENDED, id, &[]))
                             .map_err(mls)?;
-                        endpoint.acknowledge(&sealed).map_err(mls)?;
+                        keep.endpoint.acknowledge(&sealed).map_err(mls)?;
                         Ok(sealed)
                     },
                     // Kept in the same transaction as the advanced ratchet.
@@ -309,7 +517,7 @@ impl State {
                         .map(drop)
                     },
                 )
-                .map(Some),
+                .map(|(sealed, _)| Some(sealed)),
         }
     }
 
@@ -336,42 +544,50 @@ impl State {
 }
 
 impl Inner {
-    /// Run `change` on the endpoint, then write it back with `also` in one
-    /// transaction. A failure anywhere reads the endpoint back from the file.
+    fn waiting(&self) -> io::Result<bool> {
+        self.db
+            .query_row("SELECT EXISTS(SELECT 1 FROM outgoing)", [], |r| r.get(0))
+            .map_err(storage)
+    }
+
+    /// Run `change` inside a transaction, then keep the endpoint (its own
+    /// queue moved into the outgoing one) and `also` in it. A failure
+    /// anywhere commits nothing and reads the endpoint back from the file.
+    /// Answers whether anything was queued.
     fn write<T>(
         &mut self,
-        change: impl FnOnce(&mut Endpoint) -> io::Result<T>,
-        also: impl FnOnce(&rusqlite::Transaction<'_>, &T) -> rusqlite::Result<()>,
-    ) -> io::Result<T> {
+        change: impl FnOnce(&mut Keep<'_>) -> io::Result<T>,
+        also: impl FnOnce(&Transaction<'_>, &T) -> rusqlite::Result<()>,
+    ) -> io::Result<(T, bool)> {
+        let Inner { db, endpoint } = self;
         let result = (|| {
-            let output = change(&mut self.endpoint)?;
-            let snapshot = self.endpoint.snapshot().map_err(mls)?;
-            let tx = self
-                .db
+            let tx = db
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(storage)?;
+            let mut keep = Keep {
+                endpoint,
+                tx: &tx,
+                queued: false,
+            };
+            let output = change(&mut keep)?;
+            keep.drain()?;
+            let queued = keep.queued;
+            let snapshot = endpoint.snapshot().map_err(mls)?;
             tx.execute("UPDATE mls SET endpoint=?1 WHERE id=1", [snapshot])
                 .map_err(storage)?;
             also(&tx, &output).map_err(storage)?;
             tx.commit().map_err(storage)?;
-            Ok(output)
+            Ok((output, queued))
         })();
         if result.is_err()
-            && let Ok(Some(kept)) = load(&self.db)
+            && let Ok(Some(kept)) = load(db)
         {
-            self.endpoint = kept;
+            *endpoint = kept;
         }
         result
     }
 }
 
-fn commit_waits() -> io::Error {
-    io::Error::new(io::ErrorKind::WouldBlock, "a commit waits to be posted first")
-}
-
-fn no_group() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidData,
-        "the data directory holds no joined group: enrol this end first",
-    )
+fn queue_waits() -> io::Error {
+    io::Error::new(io::ErrorKind::WouldBlock, "a queued entry is posted first")
 }

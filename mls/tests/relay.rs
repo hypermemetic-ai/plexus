@@ -55,7 +55,9 @@ impl Key {
             .read_exact(&mut seed)
             .unwrap();
         let file = dir.join(name);
-        std::fs::write(&file, seed).unwrap();
+        // As Synapse writes a key: the seed in base64 text.
+        use base64::Engine;
+        std::fs::write(&file, base64::engine::general_purpose::STANDARD.encode(seed)).unwrap();
         Self {
             identity: Identity::from_key_file(&file).unwrap(),
             file,
@@ -121,11 +123,18 @@ struct World {
     url: String,
     relay: Key,
     person: Key,
+    laptop: Key,
     machine: Machine,
     members: Vec<(String, PathBuf)>,
 }
 
 async fn world(names: &[&str]) -> World {
+    world_keyed(names, false).await
+}
+
+/// `world`; when `keyed`, the first member's MLS key is the person's own key
+/// (the one it signs in to the relay with), read from the same key file.
+async fn world_keyed(names: &[&str], keyed: bool) -> World {
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let (relay, person, laptop) = (
         Key::new(dir.path(), "relay.key"),
@@ -138,18 +147,26 @@ async fn world(names: &[&str]) -> World {
         .accept("laptop".into(), laptop.pin().into())
         .await
         .unwrap();
-    let (machine_ep, endpoints) = group(names);
-    keep(dir.path(), "machine", &machine_ep);
+    let given = names
+        .iter()
+        .enumerate()
+        .map(|(at, name)| match at == 0 && keyed {
+            true => plexus_mls::endpoint_from_key_file(name.as_bytes(), &person.file).unwrap(),
+            false => plexus_mls::endpoint::Endpoint::new(name.as_bytes()).unwrap(),
+        })
+        .collect();
+    let (machine_ep, endpoints) = group_of(given, names);
+    drop(keep(dir.path(), "machine", &machine_ep));
     let members = names
         .iter()
         .zip(&endpoints)
         .map(|(name, ep)| {
-            keep(dir.path(), name, ep);
+            drop(keep(dir.path(), name, ep));
             (principal(&ep.signature_key()), dir.path().join(name))
         })
         .collect();
     let machine = Machine::open(
-        &dir.path().join("machine"),
+        plexus_mls::State::open(&dir.path().join("machine")).unwrap(),
         &door,
         relay.pin(),
         &laptop.identity,
@@ -163,6 +180,7 @@ async fn world(names: &[&str]) -> World {
         url,
         relay,
         person,
+        laptop,
         machine,
         members,
     }
@@ -171,7 +189,7 @@ async fn world(names: &[&str]) -> World {
 impl World {
     fn member(&self, at: usize) -> Member {
         Member::open(
-            &self.members[at].1,
+            plexus_mls::State::open(&self.members[at].1).unwrap(),
             &self.url,
             self.relay.pin(),
             &self.person.identity,
@@ -293,6 +311,47 @@ async fn the_same_studio_reaches_its_kiln_over_a_member_through_a_running_relay(
         assert_eq!(fired, format!("900 degrees for {}", member.principal()));
         let asked = text(&rpc(&kiln), "kiln.ask", serde_json::json!({})).await;
         assert_eq!(asked, world.machine.principal());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_key_is_one_caller_over_pinned_wss_and_through_the_relay_and_one_grant_admits_both() {
+    timeout(Duration::from_secs(120), async {
+        let world = world_keyed(&["ada", "bea"], true).await;
+        let key = world.person.pin().to_owned();
+        // The member's MLS key is the key it signs in to the relay with.
+        assert_eq!(world.members[0].0, key);
+
+        // One server, one grant: `write` for that key alone.
+        let counts = Counts::default();
+        let server = echo_server(&counts, Some(key.clone()));
+        let (_served, _) = serve_all(&world.machine, server.clone());
+        let direct = plexus::tls::Listen::new(&world.laptop.identity, [key.as_str()])
+            .unwrap()
+            .spawn("127.0.0.1:0".parse().unwrap(), server)
+            .await
+            .unwrap();
+
+        // Directly, over pinned wss://, the machine's own key pinned.
+        let straight = dial(&world.person, &world.laptop, &format!("wss://{direct}/")).await;
+        // Through the relay, sealed.
+        let relayed = client(world.connect(&world.member(0)).await);
+
+        for conn in [&straight, &relayed] {
+            assert_eq!(who(conn).await, (key.clone(), key.clone(), false));
+            let wrote: String =
+                serde_json::from_str(conn.call("echo.write", ()).await.unwrap().get()).unwrap();
+            assert_eq!(wrote, key);
+        }
+        assert_eq!(counts.writes.load(Ordering::SeqCst), 2);
+
+        // A key the grant does not name is refused the same way through the relay.
+        let other = client(world.connect(&world.member(1)).await);
+        assert_eq!(who(&other).await.0, world.members[1].0);
+        assert_eq!(other.call("echo.write", ()).await.unwrap_err().code(), Some("forbidden"));
+        assert_eq!(counts.writes.load(Ordering::SeqCst), 2);
     })
     .await
     .unwrap();

@@ -26,7 +26,7 @@ use simple_relay::{
     outbox::Outbox,
     simple_relay::SimpleRelay,
 };
-use std::{future::Future, io, path::Path, pin::Pin, sync::Arc, time::Duration};
+use std::{future::Future, io, pin::Pin, sync::Arc, time::Duration};
 use tokio::{
     sync::{OwnedMutexGuard, oneshot},
     time::{Instant, sleep_until},
@@ -83,15 +83,16 @@ pub struct Member {
     machine: [u8; 32],
     /// One reader of the outbox cursor at a time: held by a live session.
     reader: Arc<tokio::sync::Mutex<()>>,
+    /// One poster at a time: what the owner queued goes before the record.
+    posting: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Member {
-    /// The member over `dir`, which holds its joined group (`State::create`),
-    /// reaching the relay at `relay_url` (pinned `relay_pin`, its public
+    /// The member over `state` (its joined group: `State::open`), reaching the relay at `relay_url` (pinned `relay_pin`, its public
     /// `wss://` listener) signed in as `person`, whose destination
     /// `destination` is. Each session dials the relay afresh.
     pub fn open(
-        dir: &Path,
+        state: State,
         relay_url: &str,
         relay_pin: &str,
         person: &Identity,
@@ -110,7 +111,7 @@ impl Member {
             destination: destination.to_owned(),
             live: tokio::sync::Mutex::new(None),
         };
-        Member::new(State::open(dir)?, relay)
+        Member::new(state, relay)
     }
 
     /// The member over `state`, reaching the relay through `relay`.
@@ -135,6 +136,7 @@ impl Member {
             me,
             machine,
             reader: Arc::default(),
+            posting: Arc::default(),
         })
     }
 
@@ -193,8 +195,30 @@ impl Member {
 
 impl Member {
     async fn post(&self, record: &[u8]) -> io::Result<u64> {
-        let sealed = self.state.seal(record)?;
-        self.relay.send(sealed).await
+        let _posting = self.posting.lock().await;
+        loop {
+            self.send_queued().await?;
+            match self.state.seal(record) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                sealed => return self.relay.send(sealed?).await,
+            }
+        }
+    }
+
+    /// Post, in order, what this member's owner queued (`State::with`: a
+    /// text message, say). A session's records do it first; this does it
+    /// with no session.
+    pub async fn post_queued(&self) -> io::Result<()> {
+        let _posting = self.posting.lock().await;
+        self.send_queued().await
+    }
+
+    async fn send_queued(&self) -> io::Result<()> {
+        while let Some((seq, bytes)) = self.state.next_queued()? {
+            self.relay.send(bytes).await?;
+            self.state.posted(seq)?;
+        }
+        Ok(())
     }
 }
 
@@ -306,7 +330,7 @@ impl Session {
                     .is_ok_and(|members| members.iter().any(|m| m.signature_key == me));
                 return Ok((!still).then(|| "this member was removed by the machine".into()));
             }
-            Received::Kept | Received::Unexpected | Received::Refused => return Ok(None),
+            Received::Kept | Received::Unexpected | Received::Other => return Ok(None),
         };
         // Only the machine speaks to a member: another member's record, or
         // one the relay moved here from the inbox, is passed over.

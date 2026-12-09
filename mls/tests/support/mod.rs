@@ -16,11 +16,21 @@ pub const DESTINATION: &[u8] = b"laptop";
 /// A machine's group with one member per name, every one at the latest
 /// epoch, nothing left in any outgoing queue. The machine's endpoint first.
 pub fn group(names: &[&str]) -> (Endpoint, Vec<Endpoint>) {
+    group_of(
+        names
+            .iter()
+            .map(|name| Endpoint::new(name.as_bytes()).unwrap())
+            .collect(),
+        names,
+    )
+}
+
+/// `group`, its members' endpoints given (one made from a key, say).
+pub fn group_of(given: Vec<Endpoint>, names: &[&str]) -> (Endpoint, Vec<Endpoint>) {
     let mut machine = Endpoint::new(b"relay").unwrap();
     machine.create_group(DESTINATION).unwrap();
     let mut members: Vec<Endpoint> = Vec::new();
-    for name in names {
-        let mut member = Endpoint::new(name.as_bytes()).unwrap();
+    for (name, mut member) in names.iter().zip(given) {
         let (welcome, commit) = machine
             .add(
                 name.as_bytes(),

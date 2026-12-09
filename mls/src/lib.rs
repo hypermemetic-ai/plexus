@@ -27,9 +27,19 @@
 //! its sessions ended. Nothing the relay sends, and no field of a record,
 //! sets the caller.
 //!
-//! **Enrolment is not here.** A `Machine` or `Member` is made over a
-//! [`State`] that already holds a joined group (`State::create` with the
-//! endpoint an enrolment left), and answers a reason when it does not.
+//! **Enrolment is the owner's.** A `Member` is made over a [`State`] that
+//! holds a joined group (`State::create` with the endpoint an enrolment
+//! left, or `State::import` with another store's), and answers a reason when
+//! it does not. A `Machine` may start with none: every inbox entry that is
+//! not a channel record (a pairing request, the text API's) goes to its
+//! owner's [`Entries`] in order, in the transaction that keeps its offset,
+//! and what the owner queues there or through [`State::with`] (a Welcome, a
+//! commit, a reply) is posted in that order with the channel's records.
+//!
+//! **One key, either way in.** [`endpoint_from_key_file`] makes an endpoint
+//! whose MLS key is the key file's — the file `plexus::tls::Identity`
+//! reads — so a caller is the same `key:` principal over pinned `wss://` and
+//! through the relay, and one grant admits it both ways.
 mod flow;
 mod machine;
 mod member;
@@ -39,7 +49,8 @@ pub mod wire;
 pub use machine::{Attachment, Door, Inbox, Machine};
 pub use member::{Member, Relay, Timing, Watched};
 pub use plexus_mls_endpoint as endpoint;
-pub use state::State;
+pub use rusqlite;
+pub use state::{Entries, Entry, Keep, OPEN_WAIT, State};
 
 // A whole record (header, final flag and a full fragment) is one sealable
 // application message.
@@ -56,4 +67,39 @@ pub fn principal(key: &[u8; 32]) -> String {
         out.push_str(&format!("{byte:02x}"));
     }
     out
+}
+
+/// An endpoint whose MLS signing key is the Ed25519 seed in `key_file`, the
+/// file `plexus::tls::Identity::from_key_file` reads (Synapse's base64 text,
+/// or a bare 32-byte seed): its `signature_key()` is that identity's key, and
+/// [`principal`] of it is that identity's principal.
+pub fn endpoint_from_key_file(
+    identity: &[u8],
+    key_file: impl AsRef<std::path::Path>,
+) -> std::io::Result<endpoint::Endpoint> {
+    use base64::{
+        Engine,
+        engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig},
+    };
+    const CONFIG: GeneralPurposeConfig =
+        GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent);
+    const ENGINES: [GeneralPurpose; 2] = [
+        GeneralPurpose::new(&base64::alphabet::STANDARD, CONFIG),
+        GeneralPurpose::new(&base64::alphabet::URL_SAFE, CONFIG),
+    ];
+    let bytes = zeroize::Zeroizing::new(std::fs::read(key_file)?);
+    let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+    let decoded = std::str::from_utf8(&bytes).ok().is_some_and(|text| {
+        ENGINES
+            .iter()
+            .any(|engine| engine.decode_slice(text.trim(), seed.as_mut()) == Ok(32))
+    });
+    if !decoded {
+        let raw: &[u8; 32] = bytes.as_slice().try_into().map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid Ed25519 seed file")
+        })?;
+        seed.copy_from_slice(raw);
+    }
+    endpoint::Endpoint::with_key(identity, &seed)
+        .map_err(|e| std::io::Error::other(format!("MLS: {e}")))
 }
