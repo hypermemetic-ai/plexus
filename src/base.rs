@@ -28,14 +28,25 @@ impl<'de> serde::Deserialize<'de> for Json {
 pub struct Caller {
     principal: std::sync::Arc<str>,
     via: Option<std::sync::Arc<str>>,
+    session: Option<std::sync::Arc<str>>,
 }
 
 impl Caller {
     pub fn new(principal: impl Into<String>) -> Caller {
-        Caller { principal: std::sync::Arc::from(principal.into()), via: None }
+        Caller { principal: std::sync::Arc::from(principal.into()), via: None, session: None }
     }
-    pub(crate) fn vouch_for(&self, principal: String) -> Self {
-        Self { principal: principal.into(), via: Some(self.principal.clone()) }
+
+    /// The same caller, named as one session of its principal. The id is
+    /// opaque to the runtime: whoever admitted the connection chose it, and
+    /// the application's grant policy and methods read it back.
+    pub fn with_session(mut self, id: impl Into<String>) -> Caller {
+        self.session = Some(std::sync::Arc::from(id.into()));
+        self
+    }
+
+    // The session is the forwarded caller's, never the forwarder's own.
+    pub(crate) fn vouch_for(&self, principal: String, session: Option<String>) -> Self {
+        Self { principal: principal.into(), via: Some(self.principal.clone()), session: session.map(Into::into) }
     }
 
     /// The authenticated connection peer, including when it vouches for a user.
@@ -46,6 +57,12 @@ impl Caller {
     /// The signed-in identity: `key:54a9…`, `user:ada@example.com`.
     pub fn principal(&self) -> &str {
         &self.principal
+    }
+
+    /// The session this caller signed in as, when the connection was
+    /// admitted under one. A trusted forwarder carries it with the principal.
+    pub fn session(&self) -> Option<&str> {
+        self.session.as_deref()
     }
 }
 

@@ -7,5 +7,13 @@ description = "Native Plexus permission requests and resource grants"
 
 [dependencies]
 plexus-rpc = { path = "..", features = ["store"] }
+futures = { version = "0.3", default-features = false, features = ["std"] }
 serde_json = "1"
 tokio = { version = "1", features = ["sync"] }
+
+[dev-dependencies]
+# The test application is the one place that names a sessions store beside
+# the lease: the library takes a session's end as a future and names none.
+plexus-sessions = { path = "../../plexus-sessions" }
+plexus-rpc = { path = "..", features = ["store", "tokio"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

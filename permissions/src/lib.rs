@@ -1,5 +1,7 @@
 //! A mountable permission service. Applications validate their own target
 //! schema and consult this same book at each protected resource opening.
+use futures::future::{BoxFuture, FutureExt, Shared};
+use futures::{Stream, StreamExt};
 use plexus::{Caller, Grant, Json, Store};
 use serde_json::Value;
 use std::{
@@ -96,12 +98,13 @@ impl Book {
         }
         let mut active = self.0.leases.lock().map_err(|_| AccessError::Storage)?;
         active.retain(|_, sender| sender.receiver_count() > 0);
-        Ok(Lease(
-            active
-                .entry(k)
-                .or_insert_with(|| tokio::sync::watch::channel(()).0)
-                .subscribe(),
-        ))
+        let mut granted = active
+            .entry(k)
+            .or_insert_with(|| tokio::sync::watch::channel(()).0)
+            .subscribe();
+        Ok(Lease::until(async move {
+            let _ = granted.changed().await;
+        }))
     }
 
     fn effective(&self, db: &Store, k: &Key) -> Result<bool, AccessError> {
@@ -183,12 +186,38 @@ impl Book {
     }
 }
 
-/// A previously admitted stream stays revoked across an immediate regrant.
+/// What a held stream stands on. It ends once and stays ended: a grant that
+/// was revoked stays revoked for it across an immediate regrant.
+///
+/// [`Book::lease`] gives one that ends when its grant goes. [`Lease::until`]
+/// gives one that ends when any future the application supplies resolves:
+/// the end of the caller's session, for one. [`Lease::and_until`] joins the
+/// two.
 #[derive(Clone)]
-pub struct Lease(tokio::sync::watch::Receiver<()>);
+pub struct Lease(Shared<BoxFuture<'static, ()>>);
 impl Lease {
-    pub async fn revoked(mut self) {
-        let _ = self.0.changed().await;
+    /// A lease that ends when `ending` resolves. A caller with no session,
+    /// or nothing else to end it, is `Lease::until(std::future::pending())`.
+    pub fn until(ending: impl Future<Output = ()> + Send + 'static) -> Self {
+        Self(ending.boxed().shared())
+    }
+
+    /// This lease, ended as well when `ending` resolves, whichever is first.
+    pub fn and_until(self, ending: impl Future<Output = ()> + Send + 'static) -> Self {
+        Self::until(async move {
+            futures::future::select(self.0, ending.boxed()).await;
+        })
+    }
+
+    /// Resolves when the lease has ended.
+    pub async fn revoked(self) {
+        self.0.await
+    }
+
+    /// `stream` for as long as the lease lasts: when the lease ends the
+    /// stream ends, and its source is polled no more and dropped with it.
+    pub fn hold<S: Stream>(&self, stream: S) -> impl Stream<Item = S::Item> + use<S> {
+        stream.take_until(self.0.clone())
     }
 }
 

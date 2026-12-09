@@ -17,6 +17,10 @@ pub(crate) const FORWARD: &str = "_as";
 pub(crate) struct Forwarded {
     pub method: String,
     pub principal: String,
+    // The caller's session id, when it has one. Absent on the wire otherwise,
+    // so a call with no session reads as it always did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -98,13 +102,13 @@ impl Grants {
         let params = open.params.ok_or_else(invalid)?;
         let call: Forwarded = serde_json::from_str(params.get()).map_err(|_| invalid())?;
         let path = keyed_path(&call.method)?;
-        if call.principal.is_empty() {
+        if call.principal.is_empty() || call.session.as_deref().is_some_and(str::is_empty) {
             return Err(invalid());
         }
         let public_metadata =
             path.groups.is_empty() && matches!(path.segments.last(), Some(&"_ir" | &"_hash"));
         admit(&path.name, allowed.contains(&path.name), public_metadata)?;
-        let caller = peer.vouch_for(call.principal);
+        let caller = peer.vouch_for(call.principal, call.session);
         Ok((
             Open {
                 method: call.method,

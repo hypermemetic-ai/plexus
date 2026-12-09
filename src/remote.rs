@@ -59,7 +59,7 @@ impl Activation for Remote {
             return Ok(self.conn.pass_from(&address, params, input));
         }
         let caller = crate::require_caller(caller)?;
-        let body = crate::grants::Forwarded { method: address, principal: caller.principal().into(), params };
+        let body = crate::grants::Forwarded { method: address, principal: caller.principal().into(), session: caller.session().map(Into::into), params };
         let envelope = Raw::of(&body).map_err(|_| crate::failure::failure("internal", "cannot encode the forwarded call"))?;
         Ok(self.conn.pass_from(crate::grants::FORWARD, Some(envelope), input))
     }
