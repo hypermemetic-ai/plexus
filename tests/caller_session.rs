@@ -361,16 +361,15 @@ async fn a_forwarder_learns_nothing_of_sessions_where_it_may_not_forward() {
     assert_eq!(asked.load(Ordering::SeqCst), 0, "the session check was reached where the forwarder may not forward");
 
     // The method it may forward is a word a client asks about before calling
-    // it: for a pair that stands the answer is that it is no place, and for
-    // any other the same refusal the method itself would give.
+    // it. The answer is that it is no place, whatever pair is named, and the
+    // session is not looked at to give it.
     for word in ["desk.who._hash", "desk.who._ir"] {
-        let said = front.call("_as", forwarded(word, "user:ada", Some("s-1"))).await.unwrap_err();
-        assert_eq!(said.code(), Some("not-found"), "{word}");
-        for (principal, session) in &pairs[1..] {
-            let refused = front.call("_as", forwarded(word, principal, *session)).await.unwrap_err();
-            assert_eq!(refused.code(), Some("forbidden"), "{word} as {principal} {session:?}");
+        for (principal, session) in pairs {
+            let said = front.call("_as", forwarded(word, principal, session)).await.unwrap_err();
+            assert_eq!(said.code(), Some("not-found"), "{word} as {principal} {session:?}");
         }
     }
+    assert_eq!(asked.load(Ordering::SeqCst), 0, "the session check was reached for a word that is no place");
 
     // Where it may forward, the place's description is its to ask, under the same check of the session.
     for address in ["desk._hash", "desk._ir"] {
