@@ -384,7 +384,7 @@ impl Server {
         Ok(())
     }
 
-    #[cfg(feature = "tls")]
+    #[cfg(feature = "tokio")]
     pub(crate) fn mount_peer_at(&mut self, at: &str, child: Box<dyn Activation>) -> io::Result<()> {
         let occupied = self.places.iter().any(|entry| match entry {
             Entry::Described(place) => place.place == at,

@@ -66,12 +66,15 @@ pub use input::{Input, RawInput};
 mod listener;
 mod connection;
 pub mod peer;
+pub use peer::{Link, Side, Transport};
 mod bindings;
 pub use bindings::{Peer, PeerDependency, PeerInterface};
-#[cfg(feature = "tls")]
+#[cfg(feature = "tokio")]
 mod peer_host;
+#[cfg(feature = "tokio")]
+pub use peer_host::{PeerBuilder, PeerHost, RunningPeers};
 #[cfg(feature = "tls")]
-pub use peer_host::{PeerHost, PeerKeys, RunningPeers};
+pub use peer_host::PeerKeys;
 mod context;
 mod grant;
 pub use grant::Grant;

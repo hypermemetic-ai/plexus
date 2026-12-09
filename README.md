@@ -117,6 +117,24 @@ let kiln = kiln.start().await?;
 An identity can also be loaded from a file path. Listeners sharing the same
 bind address select their configured slot by the verified remote principal.
 
+`dial` and `accept` are pinned TLS, the transport built in under the `tls`
+feature. Any other transport binds a peer with `.over(transport)`: a
+`plexus::Transport` whose `link()` resolves, once the far end is present,
+with a `Link` — a `Channel`, the principal the transport proved for the far
+end (`key:<hex>`), and the `Side` that allocates odd call IDs. A link has
+ended when its channel's `receive` ends; the host then calls `link()` again,
+and after an `Err` it waits its backoff (150 ms, doubling to 5 s). A host
+whose peers are all `.over` needs no TLS identity and no `tls` feature:
+
+```rust
+let mut studio = PeerHost::without_identity(Studio);
+studio.inject_peer::<Kiln>().required().over(my_transport)?;
+let studio = studio.start().await?;
+```
+
+The activations are the same whichever transport carries them, and a
+method's `Caller` is the principal the transport named.
+
 When several kilns are configured, `inject_peer::<Kiln>()` selects which
 URL and pin supply every `Peer<Kiln>` in Studio. Extra peers can be registered
 with `peer::<Kiln>("spare")`. If only one matching peer is configured, it
@@ -129,8 +147,9 @@ streams, typed input and binary chunks.
 Serve ordinary RPC clients through `handle.server()`. By default only methods
 requesting an offline peer are unavailable. With `.required()`,
 application calls under the activation are admitted while all required slots
-are connected. Readiness drops on disconnect and recovers after a verified
-redial. In-flight calls retain their original session and are never replayed.
+are connected: from `link()` resolving and the peer offers agreeing until
+that link's channel ends. Readiness drops on disconnect and recovers after a
+verified redial. In-flight calls retain their original session and are never replayed.
 
 A peer binding is private to the activation. To publish it as a child,
 call `studio.mount_peer("kiln", "kiln")?` before start. This publishes

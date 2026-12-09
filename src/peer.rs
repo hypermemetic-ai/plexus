@@ -1,5 +1,5 @@
 //! Two independent RPC callers sharing one authenticated, ordered channel.
-use std::{future::Future, io, sync::Arc};
+use std::{future::Future, io, pin::Pin, sync::Arc};
 
 use bytes::Bytes;
 use futures::{FutureExt, SinkExt, StreamExt, TryStreamExt, channel::mpsc, future};
@@ -9,11 +9,31 @@ use serde::{Deserialize, Serialize};
 use crate::{Caller, Channel, Connection, Server};
 
 /// The transport opener allocates odd call IDs. The acceptor allocates even IDs.
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Side {
     Dial,
     Accept,
+}
+
+/// One live link to a far end: what every transport hands the runtime.
+pub struct Link {
+    pub channel: Channel,
+    /// The principal the transport proved for the far end, `key:<64 lowercase hex>`.
+    pub principal: String,
+    /// `Side::Dial` allocates odd call IDs, `Side::Accept` even. The transport says which.
+    pub side: Side,
+}
+
+/// What a peer is reached over: pinned TLS (`PeerBuilder::dial`), or anything
+/// else that yields a channel and the principal it proved
+/// (`PeerBuilder::over`).
+pub trait Transport: Send + Sync + 'static {
+    /// Resolves once the far end is present, with the link to it. Called again
+    /// each time a link ends. A link has ended when its channel's `receive` ends.
+    /// An `Err` is a failed attempt: the host calls again after its own backoff
+    /// (150 ms, doubling to 5 s, as `dial` has today).
+    fn link(&self) -> Pin<Box<dyn Future<Output = io::Result<Link>> + Send + '_>>;
 }
 
 #[derive(Serialize, Deserialize)]
