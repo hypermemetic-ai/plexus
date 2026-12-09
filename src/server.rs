@@ -130,13 +130,34 @@ impl Server {
         server
     }
 
+    /// What is set on this server that is its own and is not carried when
+    /// only its routes are used, as a registered root's and a selected
+    /// child's are: by the name of what set it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_apart(&self) -> Option<&'static str> {
+        if let Some(setting) = self.grants.configured() {
+            return Some(setting);
+        }
+        if self.registry.is_some() {
+            return Some("a registry's server (Activations::server)");
+        }
+        self.peers.is_some().then_some("peer bindings")
+    }
+
     // A handwritten Serve must not be able to publish another root's routes,
-    // or quietly install a policy that would be lost in the combined server.
+    // or set on the server it is handed anything the combined server would
+    // not carry: only routes are copied (`extend_routes`), so a policy, a
+    // forwarder, a requirement on forwarded sessions or their ending set
+    // here would be gone without a word, and a call it was meant to refuse
+    // would be answered. Each is refused by name. What a root says at hello
+    // is the one thing dropped on purpose: a registry's server says its own.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn finish_registration(&self, name: &str) -> Result<(), String> {
         let owned = |path: &str| path.split('.').next() == Some(name);
-        if self.grants.is_configured() {
-            return Err("configure shared grant policy on the registry server".to_owned());
+        if let Some(setting) = self.set_apart() {
+            return Err(format!(
+                "activation {name} set {setting} on the server it was registered into, where it would be dropped: set it on the registry's server (Activations::server)"
+            ));
         }
         if self.methods.keys().any(|path| !owned(path)) ||
             self.descendant_gates.keys().any(|path| !owned(path)) ||
@@ -188,6 +209,10 @@ impl Server {
 
     /// Permit this authenticated service to vouch for a user on one exact
     /// local, grant-protected method. The user's grant is checked on every open.
+    ///
+    /// It may also ask, for a user, the description (`_ir`, `_hash`) of a
+    /// place that method is in or under, and of no other: anywhere else a
+    /// forwarded call is refused as a peer trusted for nothing is refused.
     pub fn trust_forwarder(&mut self, peer: &str, address: &str) {
         self.grants.trust(peer, address);
     }
@@ -203,11 +228,48 @@ impl Server {
     /// caller's session is optional and is the forwarder's word alone, so a
     /// policy that limits a caller by its session cannot tell a caller who
     /// has none from one whose id was dropped on the way. It is asked at
-    /// every open, before the method's grant is checked. Calls on a
-    /// connection this server admitted itself are not forwarded and are not
-    /// asked about.
+    /// every open, before the method's grant is checked, and only once the
+    /// peer is known to be allowed to forward that call: a peer that is not
+    /// gets the refusal a stranger gets, whatever session it names. Calls on
+    /// a connection this server admitted itself are not forwarded and are
+    /// not asked about.
+    ///
+    /// The session is checked when the call opens.
+    /// [`forwarded_session_ends`](Server::forwarded_session_ends) ends a
+    /// call that outlives it.
+    ///
+    /// Set it on the server that is served. A root registered into
+    /// [`Activations`](crate::Activations) that calls it on the server it is
+    /// handed is refused registration, as one that sets a grant policy is.
     pub fn require_forwarded_session(&mut self, names: impl Fn(&str, &str) -> bool + Send + Sync + 'static) {
         self.grants.require_session(names);
+    }
+
+    /// End a forwarded call when the session it was forwarded under ends.
+    /// `ends(principal, session)` is asked once for each forwarded call that
+    /// names a session, after
+    /// [`require_forwarded_session`](Server::require_forwarded_session) has
+    /// accepted it, and answers a future that resolves when that session is
+    /// over, or `None` for a call nothing ends. The runtime keeps no
+    /// sessions and reads neither string.
+    ///
+    /// When the future resolves the call is over: the method's future or
+    /// stream is dropped, and the caller is answered `forbidden`. A future
+    /// that has already resolved, as for a session that ended between the
+    /// check and this, ends the call before the method runs. So a stream
+    /// forwarded under a session does not outlive it, whether or not the
+    /// method holds a lease.
+    ///
+    /// A forwarded call that names no session is not asked about: require
+    /// one to hold every forwarded call to a session's life. Calls on a
+    /// connection this server admitted itself are ended by whoever admitted
+    /// it, which closes the connection.
+    pub fn forwarded_session_ends<F, E>(&mut self, ends: F)
+    where
+        F: Fn(&str, &str) -> Option<E> + Send + Sync + 'static,
+        E: Future<Output = ()> + Send + 'static,
+    {
+        self.grants.end_with_session(move |principal, session| ends(principal, session).map(FutureExt::boxed));
     }
 
     #[doc(hidden)]
@@ -644,7 +706,7 @@ async fn run(
     #[cfg(feature = "trace")]
     let send = |kind: Kind, body: &[u8]| sent.send(&send, kind, body);
     let dispatch = async {
-        let (open, caller) = server.grants.resolve(open, caller, |name, trusted, metadata| {
+        let (open, caller, ending) = server.grants.resolve(open, caller, |name, trusted, metadata| {
             match routes.methods.get(name) {
                 Some(method) if trusted && method.grant.is_some() => Ok(()),
                 Some(method) if metadata && matches!(method.handler, Handler::Reflect(_)) => Ok(()),
@@ -652,55 +714,69 @@ async fn run(
                 _ => Err(failure("forbidden", "this peer may not forward the caller on this method")),
             }
         })?;
-        let given = open.params;
-        let params = given.clone().unwrap_or_else(|| raw(&serde_json::Map::new()).expect("{} is JSON"));
-        let (handler, mut context) = routes.find(&server, &open.method, caller, open.input, None).await?;
-        context.input = input;
-        match handler {
-            Handler::One(f) | Handler::Reflect(f) => match caught(f(params, context)).await.and_then(|answer| answer) {
-                Ok(answer) => {
-                    send(Kind::Item, answer.get().as_bytes());
-                    Ok(())
-                }
-                Err(f) => Err(f),
-            },
-            Handler::Many(f) => {
-                let mut items = f(params, context);
-                let mut run = 0;
-                #[cfg(feature = "trace")]
-                let mut n = 0;
-                loop {
-                    // Step aside now and then, so what is made is written as it
-                    // is made, not a window's worth at a time.
-                    run += 1;
-                    if run == RUN {
-                        run = 0;
-                        crate::yield_now().await;
+        let answer = async {
+            let given = open.params;
+            let params = given.clone().unwrap_or_else(|| raw(&serde_json::Map::new()).expect("{} is JSON"));
+            let (handler, mut context) = routes.find(&server, &open.method, caller, open.input, None).await?;
+            context.input = input;
+            match handler {
+                Handler::One(f) | Handler::Reflect(f) => match caught(f(params, context)).await.and_then(|answer| answer) {
+                    Ok(answer) => {
+                        send(Kind::Item, answer.get().as_bytes());
+                        Ok(())
                     }
-                    // Wait for credit before asking for the next item, so the
-                    // method runs no further ahead than the caller allowed.
-                    take(&credit).await;
-                    stamp!(enter { n += 1; (id, n) }, Asked);
-                    match caught(items.next()).await {
-                        Ok(Some(Ok(item))) => send(Kind::Item, item.get().as_bytes()),
-                        Ok(Some(Err(f))) | Err(f) => break Err(f),
-                        Ok(None) => break Ok(()),
-                    }
-                }
-            }
-            Handler::Pass(child, rest, mount_keys) => {
-                // The open carried credit for one item; the open passed on
-                // carries it on.
-                take(&credit).await;
-                let input = context.input.take();
-                let passed = child.pass_call(mount_keys.as_deref(), &rest, given, context.caller(), input);
-                match passed {
-                    Ok(items) => paced(&credit, items, send).await,
                     Err(f) => Err(f),
+                },
+                Handler::Many(f) => {
+                    let mut items = f(params, context);
+                    let mut run = 0;
+                    #[cfg(feature = "trace")]
+                    let mut n = 0;
+                    loop {
+                        // Step aside now and then, so what is made is written as it
+                        // is made, not a window's worth at a time.
+                        run += 1;
+                        if run == RUN {
+                            run = 0;
+                            crate::yield_now().await;
+                        }
+                        // Wait for credit before asking for the next item, so the
+                        // method runs no further ahead than the caller allowed.
+                        take(&credit).await;
+                        stamp!(enter { n += 1; (id, n) }, Asked);
+                        match caught(items.next()).await {
+                            Ok(Some(Ok(item))) => send(Kind::Item, item.get().as_bytes()),
+                            Ok(Some(Err(f))) | Err(f) => break Err(f),
+                            Ok(None) => break Ok(()),
+                        }
+                    }
+                }
+                Handler::Pass(child, rest, mount_keys) => {
+                    // The open carried credit for one item; the open passed on
+                    // carries it on.
+                    take(&credit).await;
+                    let input = context.input.take();
+                    let passed = child.pass_call(mount_keys.as_deref(), &rest, given, context.caller(), input);
+                    match passed {
+                        Ok(items) => paced(&credit, items, send).await,
+                        Err(f) => Err(f),
+                    }
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                Handler::Paced(f) => paced(&credit, f(params, context), send).await,
+            }
+        };
+        // A forwarded call under a session that ends is over with it: the
+        // method's future or stream is dropped here, before the end is said.
+        match ending {
+            None => answer.await,
+            Some(ending) => {
+                futures::pin_mut!(answer);
+                match future::select(ending, answer).await {
+                    Either::Left(((), _)) => Err(failure("forbidden", "the forwarded caller's session ended")),
+                    Either::Right((result, _)) => result,
                 }
             }
-            #[cfg(not(target_arch = "wasm32"))]
-            Handler::Paced(f) => paced(&credit, f(params, context), send).await,
         }
     };
     let ended = if let Some(state) = &input_state {

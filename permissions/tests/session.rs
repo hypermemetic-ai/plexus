@@ -26,7 +26,7 @@ impl Drop for Thermocouple {
     }
 }
 
-#[plexus::activation(roles(potter = ["cone", "fire", "heat"]))]
+#[plexus::activation(roles(potter = ["cone", "fire", "heat", "glow"]))]
 mod kiln {
     use super::*;
     use futures::{Stream, stream};
@@ -59,6 +59,15 @@ mod kiln {
                 Some((degrees, (probe, degrees + 1)))
             });
             lease.hold(source)
+        }
+
+        /// The kiln's glow, which holds no lease and never ends of itself.
+        pub fn glow(&self) -> impl Stream<Item = u32> + use<> {
+            self.reading.fetch_add(1, Ordering::SeqCst);
+            stream::unfold((Thermocouple(self.reading.clone()), 0), |(probe, n)| async move {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                Some((n, (probe, n + 1)))
+            })
         }
     }
 }
@@ -105,8 +114,12 @@ fn studio() -> Studio {
     server.require_forwarded_session(move |principal, session| {
         table.get(session).is_some_and(|standing| standing.principal == principal)
     });
+    // And ends a forwarded call when its session ends, whatever the method
+    // holds: the store's own signal, which the runtime only waits on.
+    let table = sessions.clone();
+    server.forwarded_session_ends(move |_, session| Some(table.ended(session)));
     // The page's own service forwards its callers to the kiln.
-    for method in ["kiln.cone", "kiln.fire", "kiln.heat"] {
+    for method in ["kiln.cone", "kiln.fire", "kiln.heat", "kiln.glow"] {
         server.trust_forwarder(FRONT, method);
     }
     Studio { server: Arc::new(server), sessions, reading }
@@ -301,6 +314,43 @@ async fn a_forwarded_stream_ends_with_the_session_it_was_forwarded_under() {
     studio.sessions.end(&minted.id).unwrap();
     tokio::time::timeout(SECOND, async { while heat.next().await.is_some() {} }).await.expect("ended within a second");
     studio.settles_at(0).await;
+}
+
+#[tokio::test]
+async fn a_forwarded_stream_that_holds_no_lease_ends_with_its_session_by_sign_out_and_by_lifetime() {
+    let studio = studio();
+    let front = studio.connect(Caller::new(FRONT));
+    let signed_out = studio.sessions.mint("user:ada", HOUR, None).unwrap();
+    let brief = studio.sessions.mint("user:ada", Duration::from_millis(300), None).unwrap();
+    let stays = studio.sessions.mint("user:ada", HOUR, None).unwrap();
+    let mut streams = Vec::new();
+    for minted in [&signed_out, &brief, &stays] {
+        let mut glow = front.stream("_as", forwarded("kiln.glow", "user:ada", Some(&minted.id))).unwrap();
+        glow.next().await.unwrap().unwrap();
+        streams.push(glow);
+    }
+    studio.settles_at(3).await;
+    studio.sessions.end(&signed_out.id).unwrap();
+    for (glow, how) in streams.iter_mut().zip(["signed out", "past its lifetime"]) {
+        let ended = tokio::time::timeout(SECOND, async {
+            loop {
+                match glow.next().await {
+                    Some(Ok(_)) => {}
+                    Some(Err(e)) => break e,
+                    None => panic!("the stream ended saying nothing"),
+                }
+            }
+        });
+        let ended = ended.await.unwrap_or_else(|_| panic!("a stream outlived its session ({how})"));
+        assert_eq!(ended.code(), Some("forbidden"), "{how}");
+    }
+    // The methods' sources are dropped; the session that stands still reads.
+    studio.settles_at(1).await;
+    streams[2].next().await.unwrap().unwrap();
+    // Under a session that has ended nothing opens.
+    let late = front.stream("_as", forwarded("kiln.glow", "user:ada", Some(&brief.id))).unwrap().next().await.unwrap();
+    assert_eq!(late.unwrap_err().code(), Some("forbidden"));
+    studio.settles_at(1).await;
 }
 
 fn book() -> Book {

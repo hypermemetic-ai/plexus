@@ -1,6 +1,7 @@
 //! Local method admission and one authenticated service hop.
 use std::collections::{HashMap, HashSet};
 
+use futures::future::BoxFuture;
 use plexus_proto::Open;
 use serde::{Deserialize, Serialize};
 
@@ -42,18 +43,43 @@ type Authorize = dyn Fn(&Caller, &str, &[&str]) -> bool + Send + Sync;
 // Whether a session id names a standing session of a principal.
 type Names = dyn Fn(&str, &str) -> bool + Send + Sync;
 
+// When a session of a principal ends, if the application says.
+type Ends = dyn Fn(&str, &str) -> Option<BoxFuture<'static, ()>> + Send + Sync;
+
+/// What `resolve` answers: the call to run, who it runs as, and what ends it.
+pub(crate) type Resolved = (Open, Option<Caller>, Option<BoxFuture<'static, ()>>);
+
 #[derive(Default)]
 pub(crate) struct Grants {
     forwarders: HashMap<String, HashSet<String>>,
     policy: Option<Box<Authorize>>,
     // Set: a forwarded call names a session, and it is its principal's.
     session: Option<Box<Names>>,
+    // Set: a forwarded call that names a session ends when that session does.
+    ends: Option<Box<Ends>>,
 }
 
 impl Grants {
+    /// The first thing set here, by the name of the `Server` method that
+    /// sets it. All of it is one server's own: none of it is carried when
+    /// routes are copied into another server.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn is_configured(&self) -> bool {
-        self.policy.is_some() || !self.forwarders.is_empty()
+    pub(crate) fn configured(&self) -> Option<&'static str> {
+        if self.session.is_some() {
+            Some("require_forwarded_session")
+        } else if self.ends.is_some() {
+            Some("forwarded_session_ends")
+        } else if self.policy.is_some() {
+            Some("authorize_grants")
+        } else if !self.forwarders.is_empty() {
+            Some("trust_forwarder")
+        } else {
+            None
+        }
+    }
+
+    pub fn end_with_session(&mut self, ends: impl Fn(&str, &str) -> Option<BoxFuture<'static, ()>> + Send + Sync + 'static) {
+        self.ends = Some(Box::new(ends));
     }
 
     pub fn authorize(
@@ -96,9 +122,9 @@ impl Grants {
         open: Open,
         peer: Option<Caller>,
         admit: impl FnOnce(&str, bool, bool) -> Result<(), Failure>,
-    ) -> Result<(Open, Option<Caller>), Failure> {
+    ) -> Result<Resolved, Failure> {
         if open.method != FORWARD {
-            return Ok((open, peer));
+            return Ok((open, peer, None));
         }
         let peer = require_caller(peer.as_ref())?;
         let denied = || {
@@ -115,11 +141,21 @@ impl Grants {
         if call.principal.is_empty() || call.session.as_deref().is_some_and(str::is_empty) {
             return Err(invalid());
         }
-        let public_metadata =
-            path.groups.is_empty() && matches!(path.segments.last(), Some(&"_ir" | &"_hash"));
-        admit(&path.name, allowed.contains(&path.name), public_metadata)?;
-        // Asked only of a peer already allowed to forward here, so nobody
-        // else learns which sessions stand.
+        // A place's description may be asked for a caller only by a peer
+        // that may forward to a method at or below that place. Anywhere else
+        // it is refused as any other address is, before the session is
+        // looked at: a description is public, so a forwarded question about
+        // one would answer nothing but whether the session stands.
+        let metadata = path.groups.is_empty()
+            && path.name.rsplit_once('.').is_some_and(|(place, last)| {
+                matches!(last, "_ir" | "_hash")
+                    && allowed.iter().any(|address| {
+                        address.strip_prefix(place).is_some_and(|rest| rest.starts_with('.'))
+                    })
+            });
+        admit(&path.name, allowed.contains(&path.name), metadata)?;
+        // Asked only of a peer already allowed to forward this call, so
+        // nobody else learns which sessions stand.
         if let Some(names) = &self.session {
             let session = call.session.as_deref().ok_or_else(|| {
                 failure("forbidden", "a forwarded call must name its caller's session")
@@ -128,6 +164,12 @@ impl Grants {
                 return Err(failure("forbidden", "the forwarded session is not a session of the forwarded caller"));
             }
         }
+        // After the check, so a session that ended between the two is
+        // answered by an ending already resolved.
+        let ending = match (&self.ends, call.session.as_deref()) {
+            (Some(ends), Some(session)) => ends(&call.principal, session),
+            _ => None,
+        };
         let caller = peer.vouch_for(call.principal, call.session);
         Ok((
             Open {
@@ -136,6 +178,7 @@ impl Grants {
                 input: open.input,
             },
             Some(caller),
+            ending,
         ))
     }
 }

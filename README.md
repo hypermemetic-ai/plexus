@@ -262,6 +262,23 @@ is checked. The function is the application's (a lookup in its own session
 store); the runtime names no sessions package. `caller.forwarded()` tells a
 policy that a forwarder vouched for the caller.
 
+The session is checked when the call opens, and only once the peer is known
+to be allowed to forward that call. A forwarder may also ask a place's `_ir`
+and `_hash` for a caller where one of its methods is at or under that place;
+anywhere else a forwarded call is refused exactly as a peer trusted for
+nothing is, whatever session it names. To end a forwarded call when its
+session ends, the receiver calls
+`forwarded_session_ends(|principal, session| …)`, which answers a future that
+resolves when that session is over (or `None`): the method's future or stream
+is then dropped and the caller answered `forbidden`. It is asked after the
+session was accepted, so a future that is already resolved ends the call
+before the method runs.
+
+All of this is set on the server that is served. A root registered into
+`Activations`, or a child selected at an opening, that sets a policy, a
+forwarder, the requirement or the ending on the server it is handed is
+refused, naming what it set: only routes are taken from that server.
+
 ### Loading resource grants at startup
 
 Enable the `grant-file` feature on your `plexus` dependency to use the loader.
