@@ -381,6 +381,14 @@ impl Opening {
         child.held(&local, |value| value, &mut server, at);
         drop(local);
         let reply = self.0.borrow_mut().take().unwrap();
+        // Only the child's routes are used: its calls are admitted by the
+        // server that holds it. Something else set here would be dropped
+        // without a word, so the opening fails saying what it was.
+        if let Some(setting) = server.set_apart() {
+            let said = format!("the child at {at} set {setting} on the server it was held in, where it would be dropped: set it on the server that is served");
+            let _ = reply.send(Err(crate::failure::failure("internal", &said)));
+            return;
+        }
         if reply.send(Ok((server, at.to_owned()))).is_ok() {
             later.run(child).await;
         }
