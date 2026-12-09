@@ -140,3 +140,86 @@ async fn the_forwarders_own_session_is_never_the_forwarded_callers() {
     let claim = json!({"method":"desk.who","principal":"user:ada","session":"s-1"});
     assert_eq!(stranger.call("_as", claim).await.unwrap_err().code(), Some("forbidden"));
 }
+
+/// A back whose desk the front may forward to, and which wants every
+/// forwarded caller named as a session: `sessions` is the application's own
+/// table of session id to principal.
+fn strict_back(sessions: &'static [(&'static str, &'static str)]) -> Arc<Server> {
+    let mut back = desk(|_, _, _| true);
+    back.trust_forwarder("front", "desk.who");
+    back.require_forwarded_session(move |principal, session| sessions.contains(&(session, principal)));
+    Arc::new(back)
+}
+
+#[tokio::test]
+async fn a_forwarded_call_with_no_session_is_refused_where_one_is_required() {
+    let back = strict_back(&[("s-1", "user:ada")]);
+    let front = connect(&back, Caller::new("front"));
+
+    let named = json!({"method":"desk.who","principal":"user:ada","session":"s-1"});
+    let got: String = serde_json::from_str(front.call("_as", named).await.unwrap().get()).unwrap();
+    assert_eq!(got, "user:ada s-1");
+
+    let dropped = json!({"method":"desk.who","principal":"user:ada"});
+    let refused = front.call("_as", dropped).await.unwrap_err();
+    assert_eq!(refused.code(), Some("forbidden"));
+
+    // Through a mounted remote, as a front forwards: a caller with no session stops at the back.
+    let mut server = Server::new();
+    server.mount("desk", Box::new(Remote::new(connect(&back, Caller::new("front")), "desk").for_caller()));
+    let server = Arc::new(server);
+    assert_eq!(text(&connect(&server, Caller::new("user:ada").with_session("s-1")), "desk.who").await, "user:ada s-1");
+    assert_eq!(connect(&server, Caller::new("user:ada")).call("desk.who", ()).await.unwrap_err().code(), Some("forbidden"));
+
+    // What the back admitted itself is not a forwarded call and is as it was.
+    assert_eq!(text(&connect(&back, Caller::new("key:ab")), "desk.who").await, "key:ab -");
+}
+
+#[tokio::test]
+async fn a_forwarded_session_must_be_the_forwarded_principals() {
+    let back = strict_back(&[("s-1", "user:ada"), ("s-9", "user:bob")]);
+    let front = connect(&back, Caller::new("front"));
+    for (principal, session) in [("user:ada", "s-9"), ("user:bob", "s-1"), ("user:ada", "s-0"), ("user:mallory", "s-1")] {
+        let paired = json!({"method":"desk.who","principal":principal,"session":session});
+        assert_eq!(front.call("_as", paired).await.unwrap_err().code(), Some("forbidden"), "{principal} as {session}");
+    }
+    let own = json!({"method":"desk.who","principal":"user:bob","session":"s-9"});
+    let got: String = serde_json::from_str(front.call("_as", own).await.unwrap().get()).unwrap();
+    assert_eq!(got, "user:bob s-9");
+    // A peer that is not trusted to forward learns nothing of which pairs stand.
+    let stranger = connect(&back, Caller::new("user:mallory"));
+    let claim = json!({"method":"desk.who","principal":"user:ada","session":"s-1"});
+    let refusal = stranger.call("_as", claim).await.unwrap_err().to_string();
+    assert!(refusal.contains("this peer may not forward the caller on this method"), "{refusal}");
+}
+
+#[tokio::test]
+async fn a_caller_says_whether_a_forwarder_vouched_for_it() {
+    let mut back = Server::new();
+    seen::serve(seen::Seen, &mut back, "seen");
+    back.authorize_grants(|_, _, _| true);
+    back.trust_forwarder("front", "seen.how");
+    let back = Arc::new(back);
+    let direct = connect(&back, Caller::new("front"));
+    assert_eq!(text(&direct, "seen.how").await, "direct");
+    // Vouching for its own name is still a forwarded call.
+    for principal in ["user:ada", "front"] {
+        let call = json!({"method":"seen.how","principal":principal});
+        let got: String = serde_json::from_str(direct.call("_as", call).await.unwrap().get()).unwrap();
+        assert_eq!(got, "forwarded");
+    }
+    assert!(!Caller::new("user:ada").with_session("s-1").forwarded());
+}
+
+#[plexus::activation(roles(reader = ["how"]))]
+mod seen {
+    use plexus::Caller;
+
+    pub struct Seen;
+
+    impl Seen {
+        pub fn how(&self, caller: &Caller) -> &'static str {
+            if caller.forwarded() { "forwarded" } else { "direct" }
+        }
+    }
+}

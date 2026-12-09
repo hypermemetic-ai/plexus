@@ -18,7 +18,8 @@ pub(crate) struct Forwarded {
     pub method: String,
     pub principal: String,
     // The caller's session id, when it has one. Absent on the wire otherwise,
-    // so a call with no session reads as it always did.
+    // so a call with no session reads as it always did. A receiver that
+    // requires one refuses the call without it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
     #[serde(
@@ -38,10 +39,15 @@ pub(crate) type MethodGrant = (&'static str, &'static [&'static str]);
 
 type Authorize = dyn Fn(&Caller, &str, &[&str]) -> bool + Send + Sync;
 
+// Whether a session id names a standing session of a principal.
+type Names = dyn Fn(&str, &str) -> bool + Send + Sync;
+
 #[derive(Default)]
 pub(crate) struct Grants {
     forwarders: HashMap<String, HashSet<String>>,
     policy: Option<Box<Authorize>>,
+    // Set: a forwarded call names a session, and it is its principal's.
+    session: Option<Box<Names>>,
 }
 
 impl Grants {
@@ -55,6 +61,10 @@ impl Grants {
         policy: impl Fn(&Caller, &str, &[&str]) -> bool + Send + Sync + 'static,
     ) {
         self.policy = Some(Box::new(policy));
+    }
+
+    pub fn require_session(&mut self, names: impl Fn(&str, &str) -> bool + Send + Sync + 'static) {
+        self.session = Some(Box::new(names));
     }
 
     pub fn trust(&mut self, peer: &str, address: &str) {
@@ -108,6 +118,16 @@ impl Grants {
         let public_metadata =
             path.groups.is_empty() && matches!(path.segments.last(), Some(&"_ir" | &"_hash"));
         admit(&path.name, allowed.contains(&path.name), public_metadata)?;
+        // Asked only of a peer already allowed to forward here, so nobody
+        // else learns which sessions stand.
+        if let Some(names) = &self.session {
+            let session = call.session.as_deref().ok_or_else(|| {
+                failure("forbidden", "a forwarded call must name its caller's session")
+            })?;
+            if !names(&call.principal, session) {
+                return Err(failure("forbidden", "the forwarded session is not a session of the forwarded caller"));
+            }
+        }
         let caller = peer.vouch_for(call.principal, call.session);
         Ok((
             Open {
