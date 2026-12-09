@@ -189,6 +189,8 @@ interrupted call can have taken effect at its destination.
 
 `Listen::spawn` supplies the verified peer to each call on the connection. An application accepting its own connections can use `server.serve_as(channel, verified_caller)` after authentication. `server.serve(channel)` serves anonymous calls. A method can take `caller: &Caller` to require a caller, or `Option<&Caller>` to accept either. The client sends only the ordinary method arguments.
 
+A caller may name the session it signed in as. Whoever admits the connection serves it as `Caller::new(principal).with_session(id)`, and a method or the grant policy reads `caller.session()`. The id is opaque to the runtime: the application chose it, and looks it up in its own records to find the session's ceiling or its end. A trusted forwarder carries it across the hop with the principal. `tests/caller_session.rs` has each case.
+
 An activation declares its opening contract with `#[plexus::activation(context = StudioCx)]`. Define the context inside the module:
 
 ```rust

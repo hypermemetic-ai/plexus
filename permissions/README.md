@@ -8,6 +8,14 @@ and exact target fields. A short-lived method can call `book.allows`. For a
 stream, acquire `book.lease` before opening the resource and stop input and
 output when `lease.revoked()` resolves.
 
+A lease can also stand on something the book does not know. `Lease::until(f)`
+ends when the future `f` resolves, and `lease.and_until(f)` ends a grant's
+lease then too, whichever comes first. An application whose callers sign in
+passes the end of the caller's session, read from `caller.session()` and its
+own sessions store; the lease names no sessions package. `lease.hold(stream)`
+is the stream for as long as the lease lasts: when the lease ends the stream
+ends and its source is dropped.
+
 A signed-in caller can use `request(method, target)`. The server takes the
 requester's identity from the connection. Repeating a pending request for
 the same grant returns its existing ID. `requests(pending?)` shows the
