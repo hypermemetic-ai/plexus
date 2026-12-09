@@ -142,7 +142,10 @@ impl Grants {
             return Err(invalid());
         }
         // A place's description may be asked for a caller only by a peer
-        // that may forward to a method at or below that place. Anywhere else
+        // that may forward to a method at or below that place.
+        // The place may be the method itself: a client asks a word's
+        // description to learn it is no place before calling it, and the
+        // peer may already forward that call. Anywhere else
         // it is refused as any other address is, before the session is
         // looked at: a description is public, so a forwarded question about
         // one would answer nothing but whether the session stands.
@@ -150,7 +153,9 @@ impl Grants {
             && path.name.rsplit_once('.').is_some_and(|(place, last)| {
                 matches!(last, "_ir" | "_hash")
                     && allowed.iter().any(|address| {
-                        address.strip_prefix(place).is_some_and(|rest| rest.starts_with('.'))
+                        address
+                            .strip_prefix(place)
+                            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
                     })
             });
         admit(&path.name, allowed.contains(&path.name), metadata)?;

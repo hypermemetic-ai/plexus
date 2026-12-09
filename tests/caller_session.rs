@@ -348,7 +348,7 @@ async fn a_forwarder_learns_nothing_of_sessions_where_it_may_not_forward() {
     let pairs = [("user:ada", Some("s-1")), ("user:ada", Some("s-2")), ("user:bob", Some("s-1")), ("user:ada", None)];
     // Metadata and methods of a place it forwards nothing in, a place that
     // is not there, names beside and below the one it is trusted for.
-    let elsewhere = ["vault._hash", "vault._ir", "vault.peek", "vault.nothing", "nowhere._hash", "nowhere._ir", "des._hash", "desk.who._hash", "desk.stamp", "_tree", "_hash"];
+    let elsewhere = ["vault._hash", "vault._ir", "vault.peek", "vault.nothing", "nowhere._hash", "nowhere._ir", "des._hash", "desk.whom._hash", "desk.stamp", "_tree", "_hash"];
     for address in elsewhere {
         for (principal, session) in pairs {
             let call = forwarded(address, principal, session);
@@ -359,6 +359,18 @@ async fn a_forwarder_learns_nothing_of_sessions_where_it_may_not_forward() {
         }
     }
     assert_eq!(asked.load(Ordering::SeqCst), 0, "the session check was reached where the forwarder may not forward");
+
+    // The method it may forward is a word a client asks about before calling
+    // it: for a pair that stands the answer is that it is no place, and for
+    // any other the same refusal the method itself would give.
+    for word in ["desk.who._hash", "desk.who._ir"] {
+        let said = front.call("_as", forwarded(word, "user:ada", Some("s-1"))).await.unwrap_err();
+        assert_eq!(said.code(), Some("not-found"), "{word}");
+        for (principal, session) in &pairs[1..] {
+            let refused = front.call("_as", forwarded(word, principal, *session)).await.unwrap_err();
+            assert_eq!(refused.code(), Some("forbidden"), "{word} as {principal} {session:?}");
+        }
+    }
 
     // Where it may forward, the place's description is its to ask, under the same check of the session.
     for address in ["desk._hash", "desk._ir"] {
