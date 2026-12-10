@@ -406,6 +406,7 @@ async fn a_grants_lease_ends_with_the_session_too_whichever_is_first() {
     assert!(!is_over(&by_grant));
     let mut server = Server::new();
     permissions::serve(Permissions::new(book.clone()), &mut server, "permissions");
+    server.operators(plexus::Operators::named(["root"]));
     let (near, far) = pair();
     tokio::spawn(Arc::new(server).serve_as(far, Caller::new("root")));
     let (root, driver) = Connection::new(near, None);
@@ -422,4 +423,39 @@ async fn a_grants_lease_ends_with_the_session_too_whichever_is_first() {
 fn a_lease_is_shared_between_threads_as_a_grants_lease_always_was() {
     fn shared<T: Clone + Send + Sync + 'static>() {}
     shared::<Lease>();
+}
+
+/// LGRANT-11: deciding is the platform's. An operator named at start who is
+/// one of the book's Plexus admins decides; a Plexus admin of the book who
+/// is not an operator, and an operator who is not one of its admins, do not;
+/// anybody signed in asks and reads their own requests, as before.
+#[tokio::test]
+async fn deciding_is_an_operator_s_and_asking_anybody_s() {
+    let book = Book::new(vec!["root".into(), "key:admin-only".into()], Vec::new(), |_, _| Ok(())).unwrap();
+    let mut server = Server::new();
+    permissions::serve(Permissions::new(book), &mut server, "permissions");
+    server.operators(plexus::Operators::named(["root", "key:operator-only"]));
+    // An application's policy that admits everything is never asked about deciding.
+    server.authorize_grants(|_, _, _| true);
+    let server = Arc::new(server);
+    let as_ = |who: &str| {
+        let (near, far) = pair();
+        tokio::spawn(server.clone().serve_as(far, Caller::new(who)));
+        let (conn, driver) = Connection::new(near, None);
+        tokio::spawn(driver);
+        conn
+    };
+    let ada = as_("user:ada");
+    let asked = ada.call("permissions.request", json!({"method": "kiln.heat", "target": {"kiln": "one"}})).await.unwrap();
+    let id = serde_json::from_str::<serde_json::Value>(asked.get()).unwrap()["id"].clone();
+    assert!(ada.call("permissions.requests", json!({})).await.is_ok(), "her own requests are hers to read");
+    for who in ["key:admin-only", "user:ada"] {
+        let refused = as_(who).call("permissions.approve", json!({"id": id})).await.unwrap_err();
+        assert_eq!(refused.code(), Some("forbidden"), "{who} is no operator");
+        assert!(refused.to_string().contains("platform"), "{who}: refused by the platform's tier, {refused}");
+    }
+    let refused = as_("key:operator-only").call("permissions.approve", json!({"id": id})).await.unwrap_err();
+    assert_eq!(refused.code(), Some("forbidden"), "an operator the book does not name is refused by the book, as before");
+    let approved = as_("root").call("permissions.approve", json!({"id": id})).await.unwrap();
+    assert_eq!(serde_json::from_str::<serde_json::Value>(approved.get()).unwrap()["status"], "approved");
 }

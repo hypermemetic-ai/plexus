@@ -208,6 +208,27 @@ impl Server {
         self.grants.authorize(check);
     }
 
+    /// Name the platform's operators (LGRANT-11, [`Operators`](crate::Operators)):
+    /// the principals who may call a method whose grant names the platform's
+    /// role, `plexus::operator` in its `roles!` block (`ui`'s writes,
+    /// `versions`' and `releases`', `permissions`' decisions). Named once,
+    /// before the server serves, from what whoever starts it said; a second
+    /// call panics, so a list is never replaced without a word, and nothing
+    /// a caller can call changes it.
+    ///
+    /// It is decided before [`authorize_grants`](Server::authorize_grants)
+    /// and apart from it: a method only the platform's role holds is never
+    /// shown to the policy, so a second policy, or one that admits
+    /// everything, admits nobody there; and the policy is shown a method's
+    /// other roles only, never `plexus:operator`. A child selected under a
+    /// path is decided by these, as every local grant is.
+    ///
+    /// `_operator` answers a signed-in caller whether they are one,
+    /// `{"operator": true}` or `false`, of themselves alone.
+    pub fn operators(&mut self, operators: crate::Operators) {
+        self.grants.name_operators(operators);
+    }
+
     /// Permit this authenticated service to vouch for a user on one exact
     /// local, grant-protected method. The user's grant is checked on every open.
     ///
@@ -463,6 +484,13 @@ impl Server {
             let places = self.places.clone();
             return Ok((Handler::One(Arc::new(move |_, _| tree(places.clone()).boxed())), CallContext::new(caller, ContextKeys::default())));
         }
+        // The caller's own tier, and nobody else's: it takes no principal.
+        if address == OPERATOR_CALL {
+            if input { return Err(failure("invalid-params", "_operator takes no input stream")); }
+            let operator = host.grants.is_operator(crate::require_caller(caller.as_ref())?);
+            let answer = raw(&serde_json::json!({ "operator": operator })).expect("an object is JSON");
+            return Ok((Handler::One(Arc::new(move |_, _| future::ready(Ok(answer.clone())).boxed())), CallContext::new(caller, ContextKeys::default())));
+        }
         let mut keyed = address.contains(['[', ']']).then(|| keyed_path(address)).transpose()?;
         let mut groups = keyed.as_mut().map(|path| std::mem::take(&mut path.groups)).unwrap_or_default();
         let name = keyed.as_ref().map_or(address, |path| path.name.as_str());
@@ -690,6 +718,9 @@ fn declared_stores(at: &str) -> Raw {
     let stores: [(); 0] = { let _ = at; [] };
     raw(&stores).expect("a list of stores is JSON")
 }
+
+/// The call that says whether its caller is one of the platform's operators.
+pub const OPERATOR_CALL: &str = "_operator";
 
 fn segment(at: &str) -> usize {
     at.bytes().filter(|&b| b == b'.').count()

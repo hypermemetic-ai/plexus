@@ -325,9 +325,56 @@ caller the holder forwarded; with one, the policy is asked and decides. No
 other peer gains anything by it, and no caller but the holder's is `held()`.
 
 All of this is set on the server that is served. A root registered into
-`Activations`, or a child selected at an opening, that sets a policy, a
-forwarder, the holder, the requirement or the ending on the server it is
+`Activations`, or a child selected at an opening, that sets a policy, the
+operators, a forwarder, the holder, the requirement or the ending on the server it is
 handed is refused, naming what it set: only routes are taken from that server.
+
+### The platform's operators
+
+A platform service (`ui`, `versions`, `releases`, `permissions`) keeps the
+underlying system: the interface, the record, the releases, the grants given
+while it runs. Its writes are no application role's. They belong to the
+platform's role, written `plexus::operator` in the `roles!` block:
+
+```rust
+roles! {
+    groups read, write;
+
+    viewer = read;            // the application says who reads
+    plexus::operator = all;   // the operators write, and read
+}
+```
+
+On the wire the role is `plexus:operator` (`plexus::OPERATOR`), a name no
+role of a block can be, and no role of a block is built from it. Who holds
+it is said once, by whoever starts the service, before it serves:
+
+```rust
+server.operators(plexus::Operators::named(operators_from_a_flag_or_a_file));
+```
+
+A second call panics, and no method adds or removes one. The server decides
+a method's grant in two tiers (`plexus::decide_grant`):
+
+1. A method whose roles include `plexus:operator` is served to an operator:
+   a named principal, on a connection admitted as them (or that the
+   process's holder vouched for). A caller a trusted forwarder vouched for is
+   never one.
+2. The `authorize_grants` policy is then shown the method's other roles
+   only. A method the platform's role alone holds is refused, `forbidden`,
+   without the policy being asked: a policy that admits everything, a second
+   `authorize_grants`, or an application role spelled `operator` or
+   `editor`, admits nobody there.
+
+Being an operator gives nothing of the application's: every other method is
+the policy's to decide, for an operator as for anybody. An application may
+narrow who counts (`Operators::narrowed(|caller| …)`, a session's ceiling,
+say); it cannot widen. `_operator` answers a signed-in caller
+`{"operator": true}` or `false`, of themselves alone, for a page to draw by.
+A child selected under a path is decided by the server's operators; a
+version a launcher holds, by the launcher's (`plexus-releases`). A root
+registered into `Activations` that names operators on the server it is
+handed is refused, as one that sets a policy is.
 
 ### Loading resource grants at startup
 

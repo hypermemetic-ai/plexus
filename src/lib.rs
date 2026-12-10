@@ -76,6 +76,7 @@ mod context;
 mod grant;
 pub use grant::Grant;
 mod grants;
+pub use grants::{OPERATOR, Operators, decide_grant};
 mod remote;
 #[cfg(not(target_arch = "wasm32"))]
 mod served;
@@ -109,7 +110,7 @@ pub use plexus_macros::{activation, Context};
 pub use plexus_proto::{Failure, Raw};
 #[cfg(not(target_arch = "wasm32"))]
 pub use served::{Serve, serve};
-pub use server::Server;
+pub use server::{OPERATOR_CALL, Server};
 #[cfg(feature = "store")]
 pub use store::Store;
 

@@ -21,9 +21,14 @@ requester's identity from the connection. Repeating a pending request for
 the same grant returns its existing ID. `requests(pending?)` shows the
 caller's own requests. A directly authenticated Plexus admin sees everyone's
 requests and can call `approve(id)`, `deny(id)`, `grant(principal, method,
-target)` and `revoke(principal, method, target)`. Applications that assign
-an ordinary admin role still provision Plexus admins separately. A permission
-request cannot add a Plexus admin.
+target)` and `revoke(principal, method, target)`. Deciding is the platform's
+role, `plexus::operator` (LGRANT-11): name the same principals as the
+server's operators (`server.operators(plexus::Operators::named(..))`), or
+nobody decides. A Plexus admin who is not an operator is refused before the
+book is asked, and an operator who is not one of the book's admins is
+refused by the book. Applications that assign an ordinary admin role still
+provision Plexus admins separately: no application role reaches these
+methods. A permission request cannot add a Plexus admin.
 
 Share one book per running service. The Plexus Store keeps request history
 and grant overrides in `permissions.db` under `--data DIR` or `PLEXUS_DATA`.
