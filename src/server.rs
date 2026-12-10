@@ -202,7 +202,8 @@ impl Server {
 
     /// Look up current role membership when a declared method grant is checked.
     /// Receives the effective caller, the IR grant name and eligible role names.
-    /// Without a policy, every method declaring a grant is denied.
+    /// Without a policy, every method declaring a grant is denied, but to a
+    /// caller the process's holder forwarded ([`trust_holder`](Server::trust_holder)).
     pub fn authorize_grants(&mut self, check: impl Fn(&Caller, &str, &[&str]) -> bool + Send + Sync + 'static) {
         self.grants.authorize(check);
     }
@@ -215,6 +216,36 @@ impl Server {
     /// forwarded call is refused as a peer trusted for nothing is refused.
     pub fn trust_forwarder(&mut self, peer: &str, address: &str) {
         self.grants.trust(peer, address);
+    }
+
+    /// Trust whoever holds this process: the one at the other end of its
+    /// stdin and stdout, which started it and owns it. The stdio listener
+    /// ([`main`](crate::main), [`main_with`](crate::main_with), an
+    /// application's default) then serves stdin and stdout as the holder's
+    /// ([`serve_held`](Server::serve_held)); a `--ws` or `--wss` listener,
+    /// and any channel handed to [`serve`](Server::serve) or
+    /// [`serve_as`](Server::serve_as), is never the holder.
+    ///
+    /// The holder is no signed-in caller: a call it sends as itself runs with
+    /// none, as on [`serve`](Server::serve). A call it forwards for a caller
+    /// (as `Remote::new(..).for_caller()` sends it) is admitted on every
+    /// address, with or without a grant, and runs as that caller, whose
+    /// [`held`](Caller::held) is true and whose peer reads `holder`.
+    /// [`require_forwarded_session`](Server::require_forwarded_session) and
+    /// [`forwarded_session_ends`](Server::forwarded_session_ends) apply to it
+    /// as to any forwarded call.
+    ///
+    /// This hands the grant decision to the holder: a method that declares
+    /// a grant is allowed to a caller the holder forwarded, unless an
+    /// [`authorize_grants`](Server::authorize_grants) policy is set here, in
+    /// which case the policy is asked as for any caller and decides.
+    pub fn trust_holder(&mut self) {
+        self.grants.trust_holder();
+    }
+
+    #[cfg(feature = "tokio")]
+    pub(crate) fn trusts_holder(&self) -> bool {
+        self.grants.trusts_holder()
     }
 
     /// Require every forwarded call to name a session of the caller it is
@@ -542,16 +573,24 @@ impl Server {
     /// Serve one channel until it closes. Every call runs at once with the
     /// others, inside this future: spawn it on any executor.
     pub fn serve(self: &Arc<Self>, channel: Channel) -> impl Future<Output = io::Result<()>> + Send + 'static {
-        self.serve_bound(channel, None)
+        self.serve_bound(channel, None, false)
+    }
+
+    /// Serve a channel as the holder's: what the stdio listener does once
+    /// [`trust_holder`](Server::trust_holder) was called. For an embedder or
+    /// a test with a channel that is not the process's stdio. Only a channel
+    /// to whoever started this process and owns it should be served so.
+    pub fn serve_held(self: &Arc<Self>, channel: Channel) -> impl Future<Output = io::Result<()>> + Send + 'static {
+        self.serve_bound(channel, None, true)
     }
 
     /// Serve a channel whose caller has already been authenticated.
     /// The caller is trusted for the lifetime of the channel.
     pub fn serve_as(self: &Arc<Self>, channel: Channel, caller: Caller) -> impl Future<Output = io::Result<()>> + Send + 'static {
-        self.serve_bound(channel, Some(caller))
+        self.serve_bound(channel, Some(caller), false)
     }
 
-    fn serve_bound(self: &Arc<Self>, channel: Channel, caller: Option<Caller>) -> impl Future<Output = io::Result<()>> + Send + 'static {
+    fn serve_bound(self: &Arc<Self>, channel: Channel, caller: Option<Caller>, held: bool) -> impl Future<Output = io::Result<()>> + Send + 'static {
         let server = self.clone();
         let Channel { send, mut receive, binary_input } = channel;
         // Keep an output-only leaf's hello byte-for-byte stable. A mount
@@ -604,7 +643,7 @@ impl Server {
                         if lock(&calls).insert(id, Running { credit: credit.clone(), abort, input: ingress }).is_some() {
                             return Err(io::Error::new(io::ErrorKind::InvalidData, "duplicate open call id"));
                         }
-                        let invocation = Invocation { id, open, caller: caller.clone(), input };
+                        let invocation = Invocation { id, open, caller: caller.clone(), held, input };
                         let ran = run(server.clone(), server.open_routes()?, invocation, out.clone(), credit, calls.clone());
                         let _ = start.unbounded_send(Abortable::new(ran, registration).map(|_| ()).boxed());
                         stamp!((id, 0), Started);
@@ -700,6 +739,8 @@ struct Invocation {
     id: u32,
     open: Open,
     caller: Option<Caller>,
+    // On the holder's channel (`serve_held`).
+    held: bool,
     input: Option<crate::RawInput>,
 }
 
@@ -711,7 +752,7 @@ async fn run(
     credit: Arc<Credit>,
     calls: Arc<Mutex<HashMap<u32, Running>>>,
 ) {
-    let Invocation { id, open, caller, input } = invocation;
+    let Invocation { id, open, caller, held, input } = invocation;
     stamp!(enter (id, 0), Running);
     let call = CallId(id);
     let input_state = input.as_ref().map(|input| input.state());
@@ -725,7 +766,7 @@ async fn run(
     #[cfg(feature = "trace")]
     let send = |kind: Kind, body: &[u8]| sent.send(&send, kind, body);
     let dispatch = async {
-        let (open, caller, ending) = server.grants.resolve(open, caller, |name, trusted, metadata| {
+        let (open, caller, ending) = server.grants.resolve(open, caller, held, |name, trusted, metadata| {
             match routes.methods.get(name) {
                 Some(method) if trusted && method.grant.is_some() => Ok(()),
                 Some(method) if metadata && matches!(method.handler, Handler::Reflect(_)) => Ok(()),
