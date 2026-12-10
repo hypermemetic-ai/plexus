@@ -58,6 +58,15 @@ name = "test-kiln"
 path = "src/bin/test-kiln/main.rs"
 required-features = ["tokio"]
 
+[[bin]]
+name = "test-held"
+path = "src/bin/test-held/main.rs"
+required-features = ["tokio"]
+
+[[test]]
+name = "held"
+required-features = ["tokio"]
+
 [[test]]
 name = "grant_file"
 required-features = ["grant-file"]

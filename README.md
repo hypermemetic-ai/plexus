@@ -304,10 +304,30 @@ is then dropped and the caller answered `forbidden`. It is asked after the
 session was accepted, so a future that is already resolved ends the call
 before the method runs.
 
+A process served over its stdin and stdout has no authenticated peer, so no
+forwarder can be trusted there. Whoever holds those pipes started the process
+and owns it, and `trust_holder()` trusts that holder:
+
+```rust
+plexus::main_with(Kiln::default(), |server| server.trust_holder())
+```
+
+The stdio listener then serves stdin and stdout with `serve_held` (an
+embedder or a test hands it any channel the same way); `--ws` and `--wss`
+are never the holder. The holder's own calls run with no caller, as on
+`serve`. A call it forwards through `_as` is admitted on every address, with
+or without a grant, its reflection included, and runs as the forwarded
+caller: `caller.held()` is true and `caller.peer()` reads `holder`.
+`require_forwarded_session` and `forwarded_session_ends` apply as to any
+forwarder. It hands the grant decision to the holder: with no
+`authorize_grants` policy, a method that declares a grant is allowed to a
+caller the holder forwarded; with one, the policy is asked and decides. No
+other peer gains anything by it, and no caller but the holder's is `held()`.
+
 All of this is set on the server that is served. A root registered into
 `Activations`, or a child selected at an opening, that sets a policy, a
-forwarder, the requirement or the ending on the server it is handed is
-refused, naming what it set: only routes are taken from that server.
+forwarder, the holder, the requirement or the ending on the server it is
+handed is refused, naming what it set: only routes are taken from that server.
 
 ### Loading resource grants at startup
 

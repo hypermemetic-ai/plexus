@@ -79,6 +79,7 @@ impl Listener {
 
     pub(crate) async fn serve(self, server: Arc<Server>) -> io::Result<()> {
         match self {
+            Self::Stdio if server.trusts_holder() => return server.serve_held(crate::stdio::stdio()).await,
             Self::Stdio => return server.serve(crate::stdio::stdio()).await,
             Self::Ws(addr) => println!("ws://{}/", crate::ws::spawn(addr, server).await?),
             #[cfg(feature = "tls")]
