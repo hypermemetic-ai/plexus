@@ -367,7 +367,10 @@ impl Server {
     }
 
     /// Say what is served at `at`: `<at>._ir` answers `ir` and `<at>._hash`
-    /// its `hash`, and `_tree` lists every place, with its hash.
+    /// its `hash`, and `_tree` lists every place, with its hash. Natively
+    /// `<at>._stores` answers the stores claimed at `at` or below it, as
+    /// they are when it is asked (with the `store` feature; else none),
+    /// opening none (`plexus::store::Declared`).
     pub fn describe(&mut self, at: &str, ir: &str) -> Result<(), serde_json::Error> {
         #[derive(serde::Deserialize)]
         struct Hashed {
@@ -380,6 +383,12 @@ impl Server {
         for (suffix, value) in [("_ir", ir), ("_hash", hash)] {
             let reflect = Handler::Reflect(Arc::new(move |_, _| future::ready(Ok(value.clone())).boxed()));
             self.register(&format!("{at}.{suffix}"), reflect, None);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let place = at.to_owned();
+            let stores = Handler::Reflect(Arc::new(move |_, _| future::ready(Ok(declared_stores(&place))).boxed()));
+            self.register(&format!("{at}._stores"), stores, None);
         }
         Ok(())
     }
@@ -441,7 +450,7 @@ impl Server {
         // always has to run, including when the requested method is _ir.
         let reflection = opened.is_none() && keyed.is_none() && (method.is_some_and(|m| matches!(m.handler, Handler::Reflect(_)))
             || matches!(mounted, Some((_, _, Mount::Activation(_)))) && name.rsplit_once('.').is_some_and(|(_, suffix)| {
-                matches!(suffix, "_ir" | "_hash") && name.split('.').all(valid_name)
+                matches!(suffix, "_ir" | "_hash" | "_stores") && name.split('.').all(valid_name)
             }));
         let mut checks = Vec::new();
         if !reflection && !self.descendant_gates.is_empty() {
@@ -631,6 +640,16 @@ impl Server {
             }
         }
     }
+}
+
+/// What `<at>._stores` answers: every store claimed at `at` or below it.
+#[cfg(not(target_arch = "wasm32"))]
+fn declared_stores(at: &str) -> Raw {
+    #[cfg(feature = "store")]
+    let stores = crate::store::declared_under(at);
+    #[cfg(not(feature = "store"))]
+    let stores: [(); 0] = { let _ = at; [] };
+    raw(&stores).expect("a list of stores is JSON")
 }
 
 fn segment(at: &str) -> usize {

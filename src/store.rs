@@ -25,6 +25,13 @@ use std::fmt;
 
 mod packed;
 pub use packed::ValueRef;
+mod migration;
+use migration::migrate;
+pub use migration::{Migration, Position, Refused};
+mod declared;
+pub use declared::Declared;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use declared::declared_under;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native;
@@ -32,6 +39,8 @@ mod native;
 use native as db;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use native::set_data;
+#[cfg(not(target_arch = "wasm32"))]
+pub use native::{data, position};
 
 #[cfg(target_arch = "wasm32")]
 mod wasm;
@@ -201,11 +210,15 @@ impl<T: FromValue> FromValue for Option<T> {
     }
 }
 
-/// An activation's database, opened at first use with its schema run on it.
+/// An activation's database, opened at first use with its schema run on
+/// it, or its migrations applied to it.
 pub struct Store {
     name: &'static str,
     schema: &'static str,
-    db: OnceCell<db::Db>,
+    migrations: Option<&'static [Migration]>,
+    /// The database and the count it is at, or why it did not open: kept
+    /// either way, so a store that did not open never opens later.
+    db: OnceCell<Result<(db::Db, u32), Refused>>,
     /// The place of the activation it is a field of, once that is served.
     #[cfg(not(target_arch = "wasm32"))]
     place: OnceCell<String>,
@@ -220,11 +233,32 @@ fn plain(name: &str) -> bool {
 impl Store {
     /// The database named `name`, among the activation's own: the same name
     /// in another activation is another database. `schema` is run whenever
-    /// it is opened, so it says `create table if not exists`.
+    /// it is opened, so it says `create table if not exists`. It never reads
+    /// or writes the migrations' table ([`Store::migrated`]).
     pub fn open(name: &'static str, schema: &'static str) -> Store {
+        Store::made(name, schema, None)
+    }
+
+    /// The database named `name`, as [`open`](Store::open) makes it, its
+    /// shape said by `migrations` in order: migration 1 is the first. At
+    /// its first use each the database has not had is applied, in one
+    /// transaction with its count, and none twice; see [`Migration`].
+    ///
+    /// The count is kept in the database, in a table of the store's own,
+    /// `plexus_migration (n integer primary key, additive integer not
+    /// null)`, a row for each migration applied. A database with no such
+    /// table is at 0, so a store that was opened with a schema and is now
+    /// migrated runs its migration 1 on the tables it already has: write
+    /// that one `create table if not exists`.
+    pub fn migrated(name: &'static str, migrations: &'static [Migration]) -> Store {
+        Store::made(name, "", Some(migrations))
+    }
+
+    fn made(name: &'static str, schema: &'static str, migrations: Option<&'static [Migration]>) -> Store {
         Store {
             name,
             schema,
+            migrations,
             db: OnceCell::new(),
             #[cfg(not(target_arch = "wasm32"))]
             place: OnceCell::new(),
@@ -233,27 +267,52 @@ impl Store {
 
     /// Claimed by the activation served at `place`, whose field it is: what
     /// `#[activation]`'s serving calls, before any method runs. The first
-    /// claim holds.
+    /// claim holds. It is said among the stores declared at that place
+    /// (`<place>._stores`, [`Declared`]); nothing is opened.
     #[cfg(not(target_arch = "wasm32"))]
     #[doc(hidden)]
     pub fn claim(&self, place: &str) {
         let _ = self.place.set(place.to_owned());
+        declared::claimed(place, self.name, self.migrations);
     }
 
-    fn db(&self) -> &db::Db {
+    /// Open it, if it is not yet open: the count of migrations the database
+    /// is at (0 for a store [`open`](Store::open)ed with a schema), or why it
+    /// does not open. A store that did not open answers the same every
+    /// later time, and every other use of it panics saying so.
+    pub fn ready(&self) -> Result<u32, Refused> {
+        self.opened().as_ref().map(|(_, count)| *count).map_err(Clone::clone)
+    }
+
+    fn opened(&self) -> &Result<(db::Db, u32), Refused> {
         self.db.get_or_init(|| {
-            let opened = if plain(self.name) { self.opened() } else { Err(Error("a name is letters, digits, `_`, `-` and `.`, not first".into())) };
-            opened.unwrap_or_else(|e| panic!("the store {:?} does not open: {e}", self.name))
+            let refused = |Error(error)| Refused::Open { store: self.name.into(), error };
+            if !plain(self.name) {
+                return Err(refused(Error("a name is letters, digits, `_`, `-` and `.`, not first".into())));
+            }
+            let db = self.connect().map_err(refused)?;
+            let count = match self.migrations {
+                Some(migrations) => migrate(&db, self.name, migrations)?,
+                None => 0,
+            };
+            Ok((db, count))
         })
     }
 
+    fn db(&self) -> &db::Db {
+        match self.opened() {
+            Ok((db, _)) => db,
+            Err(refused) => panic!("{refused}"),
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
-    fn opened(&self) -> Result<db::Db> {
+    fn connect(&self) -> Result<db::Db> {
         db::Db::open(self.place.get().map(String::as_str), self.name, self.schema)
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn opened(&self) -> Result<db::Db> {
+    fn connect(&self) -> Result<db::Db> {
         db::Db::open(self.name, self.schema)
     }
 

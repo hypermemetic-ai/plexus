@@ -151,7 +151,7 @@ impl Grants {
         // one would answer nothing but whether the session stands.
         let metadata = path.groups.is_empty()
             && path.name.rsplit_once('.').is_some_and(|(place, last)| {
-                matches!(last, "_ir" | "_hash")
+                matches!(last, "_ir" | "_hash" | "_stores")
                     && allowed.iter().any(|address| {
                         address
                             .strip_prefix(place)
