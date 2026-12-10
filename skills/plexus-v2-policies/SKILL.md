@@ -10,7 +10,7 @@ Use this with the [v2 activation skill](../plexus-v2-activations/SKILL.md). Deci
 | Question | Where the decision lives |
 | --- | --- |
 | Who is calling? | The authenticated transport supplies `Caller`. A context field with `#[from(caller)]` can resolve an application identity through `FromCaller`. Use the verified principal for authorization. |
-| Who may invoke this method? | Declare `roles(reader = ["level"], operator = [reader, "fill"])` on the activation. Use `server.authorize_grants` to check the effective caller, grant name and eligible roles on each opening. A declared grant with no policy denies the call. |
+| Who may invoke this method? | Declare `roles! { groups read, write; reader = read; operator = reader + write; }` in the activation's module, and mark each method `#[group(read)]` or `#[group(write)]` (`#[public]` for one anyone may call). Use `server.authorize_grants` to check the effective caller, grant name and eligible roles on each opening. A declared grant with no policy denies the call. |
 | May the caller enter this tenant or child? | Put the typed keys and verified identity in a `#[derive(plexus::Context)]` and declare `context = StudioCx`. Its `#[open]` check applies to the activation and its descendants. |
 | May this user operate on this exact object? | In the application, validate the method and target, check membership in the target org within the caller's session ceiling when applicable, then consult the resource grant. Do this before pairing, polling input, or starting work. |
 

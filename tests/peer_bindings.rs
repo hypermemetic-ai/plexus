@@ -8,18 +8,26 @@ use std::{
     time::Duration,
 };
 
-#[plexus::activation(roles(operator=["who","sequence","echo"]))]
+#[plexus::activation]
 mod kiln {
     use futures::{Stream, StreamExt};
     use plexus::{Caller, Input};
     pub struct Kiln(pub u32);
+    roles! {
+        groups run;
+        operator = run;
+    }
+
     impl Kiln {
+        #[group(run)]
         pub fn who(&self, caller: &Caller) -> (u32, String) {
             (self.0, caller.principal().to_owned())
         }
+        #[group(run)]
         pub fn sequence(&self, n: u32) -> impl Iterator<Item = u32> {
             0..n
         }
+        #[group(run)]
         pub fn echo(&self, chunks: Input<plexus::Bytes>) -> impl Stream<Item = plexus::Bytes> {
             chunks.map(|v| v.expect("test input"))
         }

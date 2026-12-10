@@ -6,16 +6,23 @@ use plexus::tls::{Identity, Listen};
 use plexus::{Serve, Server};
 use std::sync::Arc;
 
-#[plexus::activation(roles(operator = ["heat", "who"]))]
+#[plexus::activation]
 mod kiln {
     use plexus::Caller;
     pub struct Kiln;
+    roles! {
+        groups run;
+        operator = run;
+    }
+
     impl Kiln {
         /// The kiln warming up, one reading at a time.
+        #[group(run)]
         pub fn heat(&self, cone: u8) -> impl Iterator<Item = u32> {
             (1..=3).map(move |n| n * 100 * u32::from(cone))
         }
         /// Whom the kiln thinks is calling.
+        #[group(run)]
         pub fn who(&self, caller: &Caller) -> String {
             caller.principal().to_owned()
         }

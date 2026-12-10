@@ -26,7 +26,7 @@ impl Drop for Thermocouple {
     }
 }
 
-#[plexus::activation(roles(potter = ["cone", "fire", "heat", "glow"]))]
+#[plexus::activation]
 mod kiln {
     use super::*;
     use futures::{Stream, stream};
@@ -37,16 +37,24 @@ mod kiln {
         pub reading: Arc<AtomicUsize>,
     }
 
+    roles! {
+        groups firing;
+        potter = firing;
+    }
+
     impl Kiln {
+        #[group(firing)]
         pub fn cone(&self) -> u32 {
             6
         }
 
+        #[group(firing)]
         pub fn fire(&self) -> String {
             "firing".into()
         }
 
         /// The kiln's heat, for as long as anyone listens: it never ends.
+        #[group(firing)]
         pub fn heat(&self, caller: &Caller) -> impl Stream<Item = u32> + use<> {
             // What this stream stands on: the session its caller signed in as.
             let lease = match caller.session() {
@@ -62,6 +70,7 @@ mod kiln {
         }
 
         /// The kiln's glow, which holds no lease and never ends of itself.
+        #[group(firing)]
         pub fn glow(&self) -> impl Stream<Item = u32> + use<> {
             self.reading.fetch_add(1, Ordering::SeqCst);
             stream::unfold((Thermocouple(self.reading.clone()), 0), |(probe, n)| async move {

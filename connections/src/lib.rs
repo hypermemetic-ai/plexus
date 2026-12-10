@@ -32,7 +32,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-#[plexus::activation(roles(viewer = ["list"], operator = [viewer, "connect", "accept", "replace", "remove"]))]
+#[plexus::activation]
 pub mod connections {
     use plexus::Json;
 
@@ -71,31 +71,43 @@ pub mod connections {
         pub(super) control: super::Control,
     }
 
+    roles! {
+        groups read, write;
+
+        viewer   = read;
+        operator = viewer + write;
+    }
+
     impl Connections {
         /// Dial a service and serve it at `name`. `at` is its place there,
         /// `name` unless given. With an interface, it must fit.
+        #[group(write)]
         pub async fn connect(&self, name: String, url: String, key: String, at: Option<String>, interface: Option<Json>) -> Result<(), ConnectionsError> {
             self.control.dial(name, url, key, at, interface, false).await
         }
 
         /// Let the service holding `key` dial in and be served at `name`,
         /// each time it fits the interface (an IR, as `_ir` answers it).
+        #[group(write)]
         pub async fn accept(&self, name: String, key: String, interface: Json, at: Option<String>) -> Result<(), ConnectionsError> {
             self.control.admit(name, key, interface, at).await
         }
 
         /// Dial another service and serve it at a name already connected.
         /// Streams open on the old one continue.
+        #[group(write)]
         pub async fn replace(&self, name: String, url: String, key: String, at: Option<String>, interface: Option<Json>) -> Result<(), ConnectionsError> {
             self.control.dial(name, url, key, at, interface, true).await
         }
 
         /// Stop serving a connected service. Its streams already open continue.
+        #[group(write)]
         pub async fn remove(&self, name: String) -> Result<(), ConnectionsError> {
             self.control.remove(name).await
         }
 
         /// Every service connected or allowed to dial in.
+        #[group(read)]
         pub fn list(&self) -> Vec<Service> {
             self.control.list()
         }

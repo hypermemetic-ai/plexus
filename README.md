@@ -234,8 +234,35 @@ MIT.
 
 ### Native method grants and a trusted service hop
 
-An activation declaring `roles(viewer = ["audit"], operator = [viewer, "heat"])`
-registers a grant for each method. A native server's `authorize_grants`
+An activation declares its roles in a `roles!` block inside its module, with
+no strings, and each method says its groups:
+
+```rust
+roles! {
+    groups read, firing;
+
+    viewer   = read;
+    operator = viewer + firing;
+}
+
+impl Kiln {
+    #[group(firing)]
+    pub fn heat(&self, cone: u8) -> impl Stream<Item = Reading> { … }
+
+    #[group(read)]
+    pub fn audit(&self) -> Observation { … }
+}
+```
+
+A role is an expression over groups, other roles and methods: `+` either,
+`-` the first without the second, `&` both. One operator a level, and
+parentheses for the rest: `(read + write) - list`. `all`, alone, is every
+granted method (`admin = all;`); no other role is built from it, so a method
+added later joins a role only through a group that role names. Every name is
+lower snake_case, and a group, a role and a method never share one. A method
+with no grant is marked `#[public]`; one with neither mark does not compile.
+A child activation says its own roles: a parent's do not reach it. The macro works each role out when the
+activation compiles and registers a grant for each method. A native server's `authorize_grants`
 callback receives the effective caller, the activation's canonical IR grant
 (such as `kiln.heat`, independent of its mount point), and the roles that
 include it. This is where the application consults current role assignments.
