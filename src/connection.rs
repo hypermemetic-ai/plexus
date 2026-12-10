@@ -5,8 +5,8 @@ use std::fmt;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::task::{Context, Poll, Waker};
 
 use futures::channel::{mpsc, oneshot};
@@ -198,12 +198,21 @@ struct Shared {
     stride: u32,
     expects: Option<String>,
     hello: future::Shared<oneshot::Receiver<String>>,
+    /// What [`Connection::end`] ended it with: every call still open, and
+    /// every call opened after, fails with it. Read only once a call's
+    /// inbox is closed, never per item.
+    ended: OnceLock<Failure>,
+    /// Stops the driver.
+    stop: AbortHandle,
+    /// Calls opened and not yet ended or dropped.
+    open: AtomicUsize,
 }
 
 impl Connection {
     /// A connection over `channel`, and the future that runs it: spawn it
     /// on any executor. It ends when the channel closes, or when every
-    /// clone of the connection and every call it opened is gone.
+    /// clone of the connection and every call it opened is gone, or when
+    /// it is [`end`](Connection::end)ed.
     ///
     /// `expects` is the interface hash the caller was made for; [`ready`]
     /// refuses any other.
@@ -220,6 +229,7 @@ impl Connection {
         let (said, hello) = oneshot::channel();
         let (tell, told) = mpsc::unbounded();
         let (uploads, uploading) = mpsc::unbounded();
+        let (stop, stopped) = AbortHandle::new_pair();
         let shared = Arc::new(Shared {
             binary_input: Arc::new(AtomicBool::new(false)),
             out,
@@ -229,6 +239,9 @@ impl Connection {
             stride,
             expects: expects.map(str::to_owned),
             hello: hello.shared(),
+            ended: OnceLock::new(),
+            stop,
+            open: AtomicUsize::new(0),
         });
         let Channel { send, receive, binary_input } = channel;
         let drive = drive(receive, pump(send, frames), Arc::downgrade(&shared), told, said, binary_input);
@@ -242,7 +255,28 @@ impl Connection {
                 Either::Left((r, _)) | Either::Right((r, _)) => r,
             }
         };
+        // Ended (`Connection::end`), it stops where it is: dropped, it drops
+        // every call's slot, which closes each inbox.
+        let drive = Abortable::new(drive, stopped).map(|ran| ran.unwrap_or(Ok(())));
         (Connection { shared }, drive)
+    }
+
+    /// End the connection now: every call open on it ends with `failure`
+    /// once its reader has taken what was already handed to it, every call
+    /// opened on it after fails with `failure`, and the future that runs it
+    /// completes (so [`Remote::child`](crate::Remote::child)'s process is
+    /// killed and reaped). Not `unavailable`, so a caller can tell a
+    /// connection ended on purpose (`replaced`) from one that was lost. The
+    /// first end holds; a connection that had closed already is unchanged.
+    pub fn end(&self, failure: Failure) {
+        let _ = self.shared.ended.set(failure);
+        self.shared.stop.abort();
+    }
+
+    /// How many calls are open on it now: opened, and not yet ended (their
+    /// end read by their reader) or dropped. Zero says nothing runs on it.
+    pub fn open_calls(&self) -> usize {
+        self.shared.open.load(Ordering::Acquire)
     }
 
     /// The interface the other end said at hello, once it has; refused if
@@ -306,13 +340,13 @@ impl Connection {
                         }
                     }
                     Some(Event::End(end)) => {
-                        call.done = true;
+                        call.finish();
                         stamp!((call.id, 0), Returned);
                         return end.map(|()| got.unwrap_or_else(null)).map_err(Error::Failed);
                     }
                     None => {
-                        call.done = true;
-                        return Err(Error::Closed);
+                        call.finish();
+                        return Err(call.shared.closed());
                     }
                 }
             }
@@ -362,13 +396,16 @@ impl Connection {
     pub(crate) fn pass_from(&self, method: &str, params: Option<Raw>, input: Option<Source>) -> Passed {
         match self.open(method, params, false, input) {
             Ok(call) => Passed(Ok(call)),
-            Err(_) => Passed::failed(unavailable()),
+            Err(_) => Passed::failed(self.shared.gone()),
         }
     }
 
     /// `window`: the driver grants the rest of the window once the first
     /// item is in, unless the end is right behind it ([`Slot::window`]).
     fn open(&self, method: &str, params: Option<Raw>, window: bool, input: Option<Source>) -> Result<Open, Error> {
+        if self.shared.ended.get().is_some() {
+            return Err(self.shared.closed());
+        }
         let inbox = Arc::new(Inbox::default());
         // Zero marks exhaustion. Never reuse an ID while a previous call may be live.
         let id = self.shared.next.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
@@ -416,14 +453,15 @@ impl Connection {
                 });
                 if ended { Poll::Ready(()) } else { Poll::Pending }
             });
-            self.shared.uploads.unbounded_send(Abortable::new(pump, registration).map(|_| ()).boxed()).map_err(|_| Error::Closed)?;
+            self.shared.uploads.unbounded_send(Abortable::new(pump, registration).map(|_| ()).boxed()).map_err(|_| self.shared.closed())?;
             Some(abort)
         } else { None };
-        self.shared.tell.unbounded_send(Told::Opened(id, slot)).map_err(|_| Error::Closed)?;
+        self.shared.tell.unbounded_send(Told::Opened(id, slot)).map_err(|_| self.shared.closed())?;
+        self.shared.open.fetch_add(1, Ordering::AcqRel);
         let call = Open { id, inbox, taken: VecDeque::new(), shared: self.shared.clone(), done: false, stop_input };
         let open = plexus_proto::Open { method: method.to_owned(), params, input: with_input };
         if !self.shared.send(Frame { call: CallId(id), seq: 0, body: Body::Open(open) }) {
-            return Err(Error::Closed);
+            return Err(self.shared.closed());
         }
         stamp!((id, 0), OpenQueued);
         Ok(call)
@@ -433,6 +471,18 @@ impl Connection {
 impl Shared {
     fn send(&self, frame: Frame) -> bool {
         self.out.send(|buf| frame.encode_into(Numbering::Counted, buf))
+    }
+
+    /// What a call fails with once the connection is gone: what it was
+    /// ended with, else closed.
+    fn closed(&self) -> Error {
+        self.ended.get().map_or(Error::Closed, |f| Error::Failed(f.clone()))
+    }
+
+    /// The same for a call passed on: what it was ended with, else
+    /// `unavailable`.
+    fn gone(&self) -> Failure {
+        self.ended.get().cloned().unwrap_or_else(unavailable)
     }
 }
 
@@ -651,6 +701,13 @@ impl Open {
     fn grant(&self, n: u32) {
         self.shared.send(Frame { call: CallId(self.id), seq: 0, body: Body::Credit(n) });
     }
+
+    /// Its end is read: it is no longer open.
+    fn finish(&mut self) {
+        if !std::mem::replace(&mut self.done, true) {
+            self.shared.open.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
 }
 
 impl Drop for Open {
@@ -659,6 +716,7 @@ impl Drop for Open {
         if self.done {
             return;
         }
+        self.shared.open.fetch_sub(1, Ordering::AcqRel);
         let _ = self.shared.tell.unbounded_send(Told::Gone(self.id));
         self.shared.send(Frame { call: CallId(self.id), seq: 0, body: Body::Cancel });
     }
@@ -693,12 +751,12 @@ impl Stream for Items {
                 Some(Ok(raw))
             }
             Some(Event::End(end)) => {
-                self.call.done = true;
+                self.call.finish();
                 end.err().map(|f| Err(Error::Failed(f)))
             }
             None => {
-                self.call.done = true;
-                Some(Err(Error::Closed))
+                self.call.finish();
+                Some(Err(self.call.shared.closed()))
             }
         })
     }
@@ -737,12 +795,12 @@ impl Stream for Passed {
         Poll::Ready(match event {
             Some(Event::Item(received)) => Some(Ok(item(received))),
             Some(Event::End(end)) => {
-                call.done = true;
+                call.finish();
                 end.err().map(Err)
             }
             None => {
-                call.done = true;
-                Some(Err(unavailable()))
+                call.finish();
+                Some(Err(call.shared.gone()))
             }
         })
     }

@@ -120,3 +120,7 @@ required-features = ["tls"]
 [[test]]
 name = "store_migrations"
 required-features = ["store"]
+
+[[test]]
+name = "ended"
+required-features = ["tokio"]
