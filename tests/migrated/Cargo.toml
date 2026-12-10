@@ -1,0 +1,36 @@
+[package]
+name = "migrated"
+description = "A kiln whose store is opened with migrations, as a component: the page's side of Store::migrated. Built once for each list of migrations (a feature each) by ../plexus-rt's scripts/migrated.sh, and run by its tests in Node and in Chromium."
+edition = "2024"
+version = "0.0.0"
+license = "MIT"
+publish = false
+
+# A component only: built to wasm32 with --lib.
+[lib]
+crate-type = ["cdylib"]
+
+# The list of migrations it knows; none of these: the first alone.
+[features]
+two = []            # the first, and a second that adds a column and an index
+two-additive = []   # the same, the second additive
+three-bad = []      # the two, and a third whose second statement is not SQL
+# The store named `other`, not `kiln`: another database.
+other = []
+
+[dependencies]
+plexus-rpc = { path = "../..", features = ["store"] }
+futures = "0.3"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wit-bindgen = { version = "0.63", features = ["async-spawn"] }
+
+[workspace]
+
+[profile.web]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

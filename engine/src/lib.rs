@@ -70,6 +70,12 @@ impl Guest for Engine {
         with(db, |c| c.prepare_cached(&sql)?.execute(params_from_iter(&params)).map(|n| n as u64))
     }
 
+    // Several statements, as a process's store runs a migration: SQLite's
+    // own loop over them, so the words of a failure are the same.
+    fn batch(db: u32, sql: String) -> Result<(), String> {
+        with(db, |c| c.execute_batch(&sql))
+    }
+
     fn query(db: u32, sql: String, params: Vec<u8>) -> Result<Vec<u8>, String> {
         let params = unpack(&params)?;
         with(db, |c| {
