@@ -98,6 +98,9 @@ fn one_that_fails() {
         let said = refused.to_string();
         assert!(said.starts_with("the store \"kiln\" does not open: migration 3 fails: "), "{said}");
         assert!(said.ends_with("; the database stays at 2"), "{said}");
+        // Word for word what a component's store says through a page's engine
+        // (../plexus-rt's test/migrations.test.ts asserts the same string).
+        assert_eq!(said, r#"the store "kiln" does not open: migration 3 fails: near "this": syntax error in  this is not sql at offset 1; the database stays at 2"#);
 
         assert_eq!(three.ready(), Err(refused.clone()), "a later use fails the same, and does not open");
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| three.execute("select 1", &[]))).unwrap_err();

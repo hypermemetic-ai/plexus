@@ -24,11 +24,10 @@ impl Db {
         sql::open(name, schema).map(Db).map_err(Error)
     }
 
-    /// A migration: one statement, as `plexus:store/sql`'s `execute` runs
-    /// one; a migration of more is refused there until the import runs a
-    /// batch.
+    /// Run one statement or more, with no parameters: a migration. The
+    /// host's engine runs them as a process's store does.
     pub(super) fn batch(&self, sql: &str) -> Result<()> {
-        self.execute(sql, &[]).map(|_| ())
+        sql::batch(self.0, sql).map_err(Error)
     }
 
     pub(super) fn execute(&self, sql: &str, params: &[Value]) -> Result<u64> {
