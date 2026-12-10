@@ -116,3 +116,7 @@ required-features = ["tls"]
 [[test]]
 name = "peer_bindings"
 required-features = ["tls"]
+
+[[test]]
+name = "store_migrations"
+required-features = ["store"]
