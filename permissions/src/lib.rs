@@ -268,6 +268,15 @@ pub mod permissions {
         #[from(caller)]
         caller: Caller,
     }
+
+    // Deciding is the platform's (LGRANT-11): an operator named when the
+    // service started, and, as before, one of the book's Plexus admins.
+    // Asking and reading one's own requests is anybody's signed in.
+    roles! {
+        groups deciding;
+
+        plexus::operator = deciding;
+    }
     pub struct PermissionRequest {
         pub id: u32,
         pub principal: String,
@@ -289,6 +298,7 @@ pub mod permissions {
     }
     impl Permissions {
         /// Ask for an exact grant for the authenticated caller.
+        #[public]
         pub fn request(
             &self,
             cx: &PermissionCx,
@@ -301,6 +311,7 @@ pub mod permissions {
             )
         }
         /// Show your requests. A directly authenticated Plexus admin sees every request.
+        #[public]
         pub fn requests(
             &self,
             cx: &PermissionCx,
@@ -309,6 +320,7 @@ pub mod permissions {
             self.book.db()?.query("SELECT id,principal,method,target,status,reviewer FROM requests WHERE (? OR principal=?) AND (NOT ? OR status='pending') ORDER BY id DESC",
                 &[self.book.admin(&cx.caller).into(), cx.caller.principal().into(), pending.unwrap_or(false).into()], request_row).map_err(Into::into)
         }
+        #[group(deciding)]
         pub fn approve(
             &self,
             cx: &PermissionCx,
@@ -316,10 +328,12 @@ pub mod permissions {
         ) -> Result<PermissionRequest, AccessError> {
             self.book.decide(&cx.caller, id, true)
         }
+        #[group(deciding)]
         pub fn deny(&self, cx: &PermissionCx, id: u32) -> Result<PermissionRequest, AccessError> {
             self.book.decide(&cx.caller, id, false)
         }
         /// Add or restore an exact grant immediately.
+        #[group(deciding)]
         pub fn grant(
             &self,
             cx: &PermissionCx,
@@ -330,6 +344,7 @@ pub mod permissions {
             self.change(&cx.caller, principal, method, target, true)
         }
         /// Revoke an exact grant, including a grant loaded at startup.
+        #[group(deciding)]
         pub fn revoke(
             &self,
             cx: &PermissionCx,
