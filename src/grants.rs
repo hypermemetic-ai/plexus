@@ -57,6 +57,8 @@ pub(crate) struct Grants {
     session: Option<Box<Names>>,
     // Set: a forwarded call that names a session ends when that session does.
     ends: Option<Box<Ends>>,
+    // Set: the process's holder may forward any caller on any address.
+    holder: bool,
 }
 
 impl Grants {
@@ -73,6 +75,8 @@ impl Grants {
             Some("authorize_grants")
         } else if !self.forwarders.is_empty() {
             Some("trust_forwarder")
+        } else if self.holder {
+            Some("trust_holder")
         } else {
             None
         }
@@ -93,6 +97,15 @@ impl Grants {
         self.session = Some(Box::new(names));
     }
 
+    pub fn trust_holder(&mut self) {
+        self.holder = true;
+    }
+
+    #[cfg(feature = "tokio")]
+    pub fn trusts_holder(&self) -> bool {
+        self.holder
+    }
+
     pub fn trust(&mut self, peer: &str, address: &str) {
         self.forwarders
             .entry(peer.into())
@@ -106,25 +119,34 @@ impl Grants {
         caller: Option<&Caller>,
     ) -> Result<(), Failure> {
         let caller = require_caller(caller)?;
-        if self
-            .policy
-            .as_ref()
-            .is_some_and(|check| check(caller, grant, roles))
-        {
+        // The holder decided before it forwarded, unless a policy is set here.
+        let allowed = match &self.policy {
+            Some(check) => check(caller, grant, roles),
+            None => caller.held(),
+        };
+        if allowed {
             Ok(())
         } else {
             Err(failure("forbidden", &format!("missing grant for {grant}")))
         }
     }
 
+    /// `held`: the channel is the process's holder's (`Server::serve_held`).
+    /// Its own calls run with no caller; what it forwards is admitted on
+    /// every address, and the method found or not as an unforwarded call is.
     pub fn resolve(
         &self,
         open: Open,
         peer: Option<Caller>,
+        held: bool,
         admit: impl FnOnce(&str, bool, bool) -> Result<(), Failure>,
     ) -> Result<Resolved, Failure> {
         if open.method != FORWARD {
-            return Ok((open, peer, None));
+            return Ok((open, if held { None } else { peer }, None));
+        }
+        if held {
+            let call = forwarded(open.params)?;
+            return self.admitted(call, open.input, Caller::held_for);
         }
         let peer = require_caller(peer.as_ref())?;
         let denied = || {
@@ -134,13 +156,8 @@ impl Grants {
             )
         };
         let allowed = self.forwarders.get(peer.principal()).ok_or_else(denied)?;
-        let invalid = || failure("invalid-params", "invalid forwarded call");
-        let params = open.params.ok_or_else(invalid)?;
-        let call: Forwarded = serde_json::from_str(params.get()).map_err(|_| invalid())?;
+        let call = forwarded(open.params)?;
         let path = keyed_path(&call.method)?;
-        if call.principal.is_empty() || call.session.as_deref().is_some_and(str::is_empty) {
-            return Err(invalid());
-        }
         // A place's description may be asked for a caller only by a peer
         // that may forward to a method at or below that place.
         // The place may be the method itself: a client asks a word's
@@ -159,6 +176,17 @@ impl Grants {
                     })
             });
         admit(&path.name, allowed.contains(&path.name), metadata)?;
+        self.admitted(call, open.input, |principal, session| peer.vouch_for(principal, session))
+    }
+
+    // The forwarded call, once its peer may send it: the session asked
+    // about, its ending found, and the caller it runs as.
+    fn admitted(
+        &self,
+        call: Forwarded,
+        input: bool,
+        vouch: impl FnOnce(String, Option<String>) -> Caller,
+    ) -> Result<Resolved, Failure> {
         // Asked only of a peer already allowed to forward this call, so
         // nobody else learns which sessions stand.
         if let Some(names) = &self.session {
@@ -175,15 +203,28 @@ impl Grants {
             (Some(ends), Some(session)) => ends(&call.principal, session),
             _ => None,
         };
-        let caller = peer.vouch_for(call.principal, call.session);
+        let caller = vouch(call.principal, call.session);
         Ok((
             Open {
                 method: call.method,
                 params: call.params,
-                input: open.input,
+                input,
             },
             Some(caller),
             ending,
         ))
     }
+}
+
+// The envelope's body, read and checked: a method's path, and a principal
+// and a session, if any, that are not empty.
+fn forwarded(params: Option<Raw>) -> Result<Forwarded, Failure> {
+    let invalid = || failure("invalid-params", "invalid forwarded call");
+    let params = params.ok_or_else(invalid)?;
+    let call: Forwarded = serde_json::from_str(params.get()).map_err(|_| invalid())?;
+    keyed_path(&call.method)?;
+    if call.principal.is_empty() || call.session.as_deref().is_some_and(str::is_empty) {
+        return Err(invalid());
+    }
+    Ok(call)
 }

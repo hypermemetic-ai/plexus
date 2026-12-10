@@ -29,11 +29,14 @@ pub struct Caller {
     principal: std::sync::Arc<str>,
     via: Option<std::sync::Arc<str>>,
     session: Option<std::sync::Arc<str>>,
+    // Vouched for by the process's holder: set only inside the crate, so no
+    // sign-in of an application's can make a caller that reads as one.
+    held: bool,
 }
 
 impl Caller {
     pub fn new(principal: impl Into<String>) -> Caller {
-        Caller { principal: std::sync::Arc::from(principal.into()), via: None, session: None }
+        Caller { principal: std::sync::Arc::from(principal.into()), via: None, session: None, held: false }
     }
 
     /// The same caller, named as one session of its principal. The id is
@@ -46,7 +49,12 @@ impl Caller {
 
     // The session is the forwarded caller's, never the forwarder's own.
     pub(crate) fn vouch_for(&self, principal: String, session: Option<String>) -> Self {
-        Self { principal: principal.into(), via: Some(self.principal.clone()), session: session.map(Into::into) }
+        Self { principal: principal.into(), via: Some(self.principal.clone()), session: session.map(Into::into), held: false }
+    }
+
+    // A caller the process's holder forwarded: its peer reads `holder`.
+    pub(crate) fn held_for(principal: String, session: Option<String>) -> Self {
+        Self { principal: principal.into(), via: Some(std::sync::Arc::from("holder")), session: session.map(Into::into), held: true }
     }
 
     /// The authenticated connection peer, including when it vouches for a user.
@@ -62,6 +70,16 @@ impl Caller {
     /// refuses such a call before any policy is asked.
     pub fn forwarded(&self) -> bool {
         self.via.is_some()
+    }
+
+    /// Whether the process's holder vouched for this caller: the one at the
+    /// other end of its stdin and stdout, on a server that called
+    /// [`Server::trust_holder`](crate::Server::trust_holder). Its
+    /// [`peer`](Caller::peer) then reads `holder`. False for every other
+    /// caller, one a [`trust_forwarder`](crate::Server::trust_forwarder)
+    /// peer vouched for included, whatever its peer is named.
+    pub fn held(&self) -> bool {
+        self.held
     }
 
     /// The signed-in identity: `key:54a9…`, `user:ada@example.com`.
