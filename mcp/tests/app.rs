@@ -9,12 +9,18 @@ use plexus_layers_mcp::{Mcp, http::HttpOrigins};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
-#[plexus::activation(roles(operator = ["read"]))]
+#[plexus::activation]
 mod meter {
     pub struct Meter {
         pub value: u32,
     }
+    roles! {
+        groups metering;
+        operator = metering;
+    }
+
     impl Meter {
+        #[group(metering)]
         pub fn read(&self) -> u32 {
             self.value
         }

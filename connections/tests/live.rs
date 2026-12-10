@@ -7,19 +7,27 @@ use serde_json::{Value, json};
 use std::{future::Future, sync::Arc, time::Duration};
 use tokio::{net::TcpListener, task::JoinHandle, time::{sleep, timeout}};
 
-#[plexus::activation(roles(operator = ["heat", "who", "ready"]))]
+#[plexus::activation]
 mod kiln {
     use futures::Stream;
     use plexus::Caller;
     pub struct Kiln(pub u32);
+    roles! {
+        groups run;
+        operator = run;
+    }
+
     impl Kiln {
+        #[group(run)]
         pub fn heat(&self, cone: u8) -> impl Stream<Item = u32> {
             let mine = self.0;
             futures::stream::iter(0..20_000).map(move |_| mine + u32::from(cone))
         }
+        #[group(run)]
         pub fn who(&self, caller: &Caller) -> (u32, String) {
             (self.0, caller.principal().to_owned())
         }
+        #[group(run)]
         pub fn ready(&self) -> bool { true }
     }
     use futures::StreamExt;

@@ -8,7 +8,7 @@ use futures::{TryStreamExt, stream};
 use plexus::{Caller, Connection, Server, pair};
 use serde_json::json;
 
-#[plexus::activation(roles(reader = ["level"], operator = [reader, "fill"]))]
+#[plexus::activation]
 mod tank {
     use super::*;
     use plexus::Input;
@@ -18,11 +18,20 @@ mod tank {
         started: AtomicUsize,
     }
 
+    roles! {
+        groups read, write;
+
+        reader   = read;
+        operator = reader + write;
+    }
+
     impl Tank {
+        #[group(read)]
         pub fn level(&self) -> u32 {
             self.started.load(Ordering::SeqCst) as u32
         }
 
+        #[group(write)]
         pub async fn fill(&self, mut water: Input<u32>) -> u32 {
             self.started.fetch_add(1, Ordering::SeqCst);
             let mut sum = 0;

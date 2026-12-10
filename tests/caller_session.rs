@@ -11,23 +11,33 @@ use futures::{FutureExt, StreamExt};
 use plexus::{Activations, Caller, Connection, Remote, Serve, Server, pair};
 use serde_json::json;
 
-#[plexus::activation(roles(reader = ["who", "session"], writer = [reader, "stamp"]))]
+#[plexus::activation]
 mod desk {
     use plexus::Caller;
 
     #[derive(Default)]
     pub struct Desk;
 
+    roles! {
+        groups read, write;
+
+        reader = read;
+        writer = reader + write;
+    }
+
     impl Desk {
         /// The principal and the session the method was called as.
+        #[group(read)]
         pub fn who(&self, caller: &Caller) -> String {
             format!("{} {}", caller.principal(), caller.session().unwrap_or("-"))
         }
 
+        #[group(read)]
         pub fn session(&self, caller: &Caller) -> Option<String> {
             caller.session().map(str::to_owned)
         }
 
+        #[group(write)]
         pub fn stamp(&self, caller: &Caller) -> String {
             format!("stamped by {}", caller.principal())
         }
@@ -216,13 +226,19 @@ async fn a_caller_says_whether_a_forwarder_vouched_for_it() {
     assert!(!Caller::new("user:ada").with_session("s-1").forwarded());
 }
 
-#[plexus::activation(roles(reader = ["how"]))]
+#[plexus::activation]
 mod seen {
     use plexus::Caller;
 
     pub struct Seen;
 
+    roles! {
+        groups read;
+        reader = read;
+    }
+
     impl Seen {
+        #[group(read)]
         pub fn how(&self, caller: &Caller) -> &'static str {
             if caller.forwarded() { "forwarded" } else { "direct" }
         }
@@ -309,13 +325,19 @@ async fn a_root_that_sets_nothing_of_the_servers_is_registered_and_the_registrys
     assert_eq!(front.call("_as", dropped).await.unwrap_err().code(), Some("forbidden"));
 }
 
-#[plexus::activation(roles(reader = ["peek"]))]
+#[plexus::activation]
 mod vault {
     use plexus::Caller;
 
     pub struct Vault;
 
+    roles! {
+        groups read;
+        reader = read;
+    }
+
     impl Vault {
+        #[group(read)]
         pub fn peek(&self, caller: &Caller) -> String {
             caller.principal().to_owned()
         }
@@ -391,7 +413,7 @@ impl Drop for Dropped {
     }
 }
 
-#[plexus::activation(roles(reader = ["ticks", "wait"]))]
+#[plexus::activation]
 mod feed {
     use super::*;
 
@@ -400,8 +422,14 @@ mod feed {
         pub waiting: Arc<AtomicBool>,
     }
 
+    roles! {
+        groups read;
+        reader = read;
+    }
+
     impl Feed {
         /// One tick, then nothing for as long as it is held.
+        #[group(read)]
         pub fn ticks(&self) -> impl futures::Stream<Item = u32> {
             let held = Dropped(self.dropped.clone());
             futures::stream::once(async { 0 }).chain(futures::stream::pending()).map(move |n| {
@@ -411,6 +439,7 @@ mod feed {
         }
 
         /// An answer that never comes.
+        #[group(read)]
         pub async fn wait(&self) -> u32 {
             let _held = Dropped(self.dropped.clone());
             self.waiting.store(true, Ordering::SeqCst);
