@@ -50,3 +50,9 @@ try {
 Each association uses one reliable ordered data channel. The `plexus/1` protocol carries up to 32 MiB per frame. Each binary message starts with 0 for a full 16,383-byte continuation or 1 for a final fragment of up to 16,383 bytes. A single 1 represents an empty frame. For existing protocols use `raw_listener` and `openDataChannel` with a distinct label. The raw path preserves nonempty binary messages up to 64 KiB and leaves protocol validation to the application.
 
 Run `cargo test --locked` here for native peers. The separate simple-relay fixture in `check/desktop.test.mjs` exercises browser MLS signaling, a debug-only Echo service, desktop permissions and both direct and forced TURN connections.
+
+## Send a video track with a data channel
+
+For remote display, create a dedicated raw listener with the label `desktop-input/1`. The caller passes `onVideo(track)` to `openDataChannel` and the browser offers one receive-only VP8 track. The accepting application calls `offers.submit_video(caller, sdp)` only after applying its local grant. Serve the returned answer stream until the grant ends. After `listener.link()` resolves, write complete VP8 frames with `video.write(bytes, captured).await`. Supply monotonic capture times so the 90 kHz RTP clock reflects the actual gaps between frames. The track and ordered channel share the authenticated offer, certificate and cancellation lifetime.
+
+`await live.stats()` reports the selected route and ICE round-trip time when available. Video counters include received bytes, decoded and dropped frames, lost packets, jitter and average decode time. The returned summary omits candidate addresses and identifiers. Applications decide when to poll and where to show it.

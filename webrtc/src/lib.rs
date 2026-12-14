@@ -59,7 +59,45 @@ impl<T: Transport> Transport for Dial<T> {
     }
 }
 
+use webrtc::{
+    rtp::{
+        codecs::vp8::Vp8Payloader,
+        packetizer::{Packetizer, new_packetizer},
+        sequence::new_random_sequencer,
+    },
+    track::track_local::{TrackLocalWriter, track_local_static_rtp::TrackLocalStaticRTP},
+};
+
+/// A send-only VP8 track scoped to one authenticated offer. Each call sends
+/// one complete encoded frame. The 90 kHz clock advances across idle periods.
+pub struct Video {
+    track: Arc<TrackLocalStaticRTP>,
+    packets: Box<dyn Packetizer + Send + Sync>,
+    prior: Option<std::time::Instant>,
+}
+impl Video {
+    pub async fn write(
+        &mut self,
+        data: plexus::bytes::Bytes,
+        captured: std::time::Instant,
+    ) -> io::Result<()> {
+        if let Some(prior) = self.prior.replace(captured) {
+            let ticks =
+                (captured.saturating_duration_since(prior).as_secs_f64() * 90000.).round() as u32;
+            self.packets.skip_samples(ticks.max(1));
+        }
+        for packet in self.packets.packetize(&data, 0).map_err(io::Error::other)? {
+            self.track
+                .write_rtp(&packet)
+                .await
+                .map_err(io::Error::other)?;
+        }
+        Ok(())
+    }
+}
+
 struct Pending {
+    video: Option<Arc<TrackLocalStaticRTP>>,
     offer: Box<Description>,
     answer: mpsc::Sender<String>,
 }
@@ -146,14 +184,60 @@ impl Offers {
         caller: &str,
         sdp: String,
     ) -> Result<impl Stream<Item = String> + Send + 'static + use<>, rtc::Refusal> {
+        self.enqueue(caller, sdp, None)
+    }
+
+    /// Accept an offer with one receive-only video section and one data channel.
+    pub fn submit_video(
+        &self,
+        caller: &str,
+        sdp: String,
+    ) -> Result<(impl Stream<Item = String> + Send + 'static + use<>, Video), rtc::Refusal> {
+        use webrtc::rtp_transceiver::rtp_codec::RTCRtpCodecCapability;
+        let track = Arc::new(TrackLocalStaticRTP::new(
+            RTCRtpCodecCapability {
+                mime_type: "video/VP8".into(),
+                clock_rate: 90000,
+                ..Default::default()
+            },
+            "screen".into(),
+            "desktop".into(),
+        ));
+        let answers = self.enqueue(caller, sdp, Some(track.clone()))?;
+        let packets = Box::new(new_packetizer(
+            1200,
+            0,
+            0,
+            Box::new(Vp8Payloader::default()),
+            Box::new(new_random_sequencer()),
+            90000,
+        ));
+        Ok((
+            answers,
+            Video {
+                track,
+                packets,
+                prior: None,
+            },
+        ))
+    }
+
+    fn enqueue(
+        &self,
+        caller: &str,
+        sdp: String,
+        video: Option<Arc<TrackLocalStaticRTP>>,
+    ) -> Result<impl Stream<Item = String> + Send + 'static + use<>, rtc::Refusal> {
         if caller != self.principal {
             return Err(rtc::Refusal::Denied);
         }
-        let offer = description(sdp, Side::Accept).map_err(|_| rtc::Refusal::InvalidOffer)?;
+        let offer = description(sdp, Side::Accept, video.is_some())
+            .map_err(|_| rtc::Refusal::InvalidOffer)?;
         let (answer, rx) = mpsc::channel(1);
         self.queue
             .try_send(Pending {
                 offer: Box::new(offer),
+                video,
                 answer,
             })
             .map_err(|_| rtc::Refusal::Busy)?;
@@ -219,23 +303,43 @@ enum Exchange {
 
 type Lease = BoxFuture<'static, ()>;
 
-fn description(sdp: String, side: Side) -> anyhow::Result<Description> {
+fn description(sdp: String, side: Side, video: bool) -> anyhow::Result<Description> {
     anyhow::ensure!(sdp.len() <= 65536);
-    let mut media = sdp.lines().filter(|s| s.starts_with("m="));
+    let media: Vec<_> = sdp.lines().filter(|s| s.starts_with("m=")).collect();
     anyhow::ensure!(
-        media
-            .next()
-            .is_some_and(|m| m.starts_with("m=application ")
+        media.len() == 1 + usize::from(video)
+            && media.iter().any(|m| m.starts_with("m=application ")
                 && m.ends_with(" UDP/DTLS/SCTP webrtc-datachannel"))
-            && media.next().is_none()
     );
+    if video {
+        let section = sdp
+            .split("\nm=")
+            .skip(1)
+            .find(|s| s.starts_with("video "))
+            .ok_or_else(|| anyhow::anyhow!("missing video"))?;
+        let directions: Vec<_> = section
+            .lines()
+            .filter(|l| {
+                matches!(
+                    *l,
+                    "a=recvonly" | "a=sendrecv" | "a=sendonly" | "a=inactive"
+                )
+            })
+            .collect();
+        anyhow::ensure!(
+            directions == ["a=recvonly"]
+                && section
+                    .lines()
+                    .any(|l| l.starts_with("a=rtpmap:") && l.ends_with(" VP8/90000"))
+        );
+    }
     let mut pins = sdp.lines().filter_map(|l| l.strip_prefix("a=fingerprint:"));
     let pin = pins
         .next()
         .and_then(|p| p.strip_prefix("sha-256 "))
         .unwrap_or_default();
     anyhow::ensure!(
-        pins.next().is_none()
+        pins.all(|other| video && other.strip_prefix("sha-256 ") == Some(pin))
             && pin.len() == 95
             && pin.split(':').count() == 32
             && pin
@@ -261,14 +365,29 @@ async fn local(peer: &RTCPeerConnection, desc: Description) -> anyhow::Result<St
 
 async fn exchange(peer: &RTCPeerConnection, signal: Exchange) -> anyhow::Result<Lease> {
     match signal {
-        Exchange::Accept(Pending { offer, answer }) => {
+        Exchange::Accept(Pending {
+            offer,
+            answer,
+            video,
+        }) => {
+            let sender = if let Some(track) = video {
+                Some(peer.add_track(track).await?)
+            } else {
+                None
+            };
             peer.set_remote_description(*offer).await?;
             let sdp = local(peer, peer.create_answer(None).await?).await?;
             answer
                 .send(sdp)
                 .await
                 .map_err(|_| anyhow::anyhow!("signaling canceled"))?;
-            Ok(Box::pin(async move { answer.closed().await }))
+            Ok(Box::pin(async move {
+                if let Some(sender) = sender {
+                    tokio::select! { _=answer.closed()=>{}, _=async { while sender.read_rtcp().await.is_ok() {} }=>{} }
+                } else {
+                    answer.closed().await;
+                }
+            }))
         }
         Exchange::Dial(conn) => {
             let sdp = local(peer, peer.create_offer(None).await?).await?;
@@ -278,7 +397,7 @@ async fn exchange(peer: &RTCPeerConnection, signal: Exchange) -> anyhow::Result<
                 .await
                 .ok_or_else(|| anyhow::anyhow!("no answer"))??;
             let sdp = serde_json::from_str(raw.get())?;
-            peer.set_remote_description(description(sdp, Side::Dial)?)
+            peer.set_remote_description(description(sdp, Side::Dial, false)?)
                 .await?;
             Ok(Box::pin(async move {
                 let _ = answers.next().await;
@@ -360,7 +479,31 @@ async fn start(
         let mut settings = SettingEngine::default();
         settings.detach_data_channels();
         settings.set_sctp_max_message_size_can_receive(65536);
-        let api = APIBuilder::new().with_setting_engine(settings).build();
+        let mut builder = APIBuilder::new().with_setting_engine(settings);
+        if matches!(&signal, Exchange::Accept(Pending { video: Some(_), .. })) {
+            use webrtc::api::{
+                interceptor_registry::register_default_interceptors, media_engine::MediaEngine,
+            };
+            let mut engine = MediaEngine::default();
+            let registry = engine.register_default_codecs().and_then(|_| {
+                register_default_interceptors(
+                    webrtc::interceptor::registry::Registry::new(),
+                    &mut engine,
+                )
+            });
+            match registry {
+                Ok(registry) => {
+                    builder = builder
+                        .with_media_engine(engine)
+                        .with_interceptor_registry(registry)
+                }
+                Err(e) => {
+                    let _ = ready.send(Err(io::Error::other(e)));
+                    return;
+                }
+            }
+        }
+        let api = builder.build();
         let peer = match api.new_peer_connection(config).await {
             Ok(p) => p,
             Err(e) => {

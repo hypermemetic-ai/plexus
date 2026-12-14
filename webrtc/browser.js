@@ -23,7 +23,7 @@ export async function leasedAnswer(stream, ended, stopped) {
 }
 
 // Attach synchronously before negotiation to catch the first greeting.
-export async function openDataChannel({ label, signal, rtc, exchange, attach, timeout = 30000 }) {
+export async function openDataChannel({ label, signal, rtc, exchange, attach, onVideo, timeout = 30000 }) {
   signal.throwIfAborted();
   const peer = new RTCPeerConnection(rtc);
   const lifetime = new AbortController();
@@ -41,6 +41,13 @@ export async function openDataChannel({ label, signal, rtc, exchange, attach, ti
     if (["disconnected", "failed", "closed"].includes(peer.connectionState)) lost();
   }, { signal: ended });
   try {
+    if (onVideo) {
+      peer.addEventListener("track", ({track, receiver}) => {
+        if ("jitterBufferTarget" in receiver) receiver.jitterBufferTarget = 0;
+        if (track.kind === "video") onVideo(track);
+      }, { signal: ended });
+      peer.addTransceiver("video", { direction: "recvonly" });
+    }
     const channel = peer.createDataChannel(label, { ordered: true });
     channel.addEventListener("close", lost, { signal: ended });
     channel.addEventListener("error", lost, { signal: ended });
@@ -58,7 +65,7 @@ export async function openDataChannel({ label, signal, rtc, exchange, attach, ti
     await Promise.race([aborted, Promise.all([negotiate(), ready])]);
     ended.throwIfAborted();
     clearTimeout(timer);
-    return { disconnect: () => close(), ended };
+    return { disconnect: () => close(), ended, stats: () => linkStats(peer) };
   } catch (error) {
     close(error);
     throw error;
@@ -136,4 +143,30 @@ export async function openPlexusChannel(signaling, { signal, rtc = {} } = {}) {
       } catch (error) { stopped.abort(error); }
     },
   };
+}
+
+// Keep candidate addresses, certificates and identifiers out of diagnostics.
+export async function linkStats(peer) {
+  const stats = await peer.getStats();
+  let pair;
+  for (const row of stats.values()) {
+    if (row.type === "transport" && row.selectedCandidatePairId) {
+      pair = stats.get(row.selectedCandidatePairId);
+      break;
+    }
+    if (row.type === "candidate-pair" && row.state === "succeeded" && row.nominated) pair = row;
+  }
+  const types = [pair?.localCandidateId, pair?.remoteCandidateId].map(id => stats.get(id)?.candidateType);
+  const route = types.includes("relay") ? "TURN" : types.every(Boolean) ? "Direct" : null;
+  const seconds = pair?.currentRoundTripTime;
+  const result = { route, rttMs: Number.isFinite(seconds) ? Math.round(seconds * 1000) : null };
+  for (const row of stats.values()) {
+    if (row.type !== "inbound-rtp" || row.kind !== "video") continue;
+    result.video = {
+      bytes: row.bytesReceived, decoded: row.framesDecoded, dropped: row.framesDropped,
+      lost: row.packetsLost, jitterMs: Math.round(row.jitter * 1000),
+      decodeMs: row.framesDecoded ? Math.round(row.totalDecodeTime * 1000 / row.framesDecoded) : null,
+    };
+  }
+  return result;
 }
