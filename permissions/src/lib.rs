@@ -14,6 +14,7 @@ type Key = (String, String, String);
 type Validate = dyn Fn(&str, &Value) -> Result<(), String> + Send + Sync;
 
 pub mod authority;
+pub mod registration;
 
 #[derive(Clone)]
 pub struct Book(Arc<Policy>);

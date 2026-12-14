@@ -138,7 +138,7 @@ impl Certificate {
         verify(&self.terms.issuer, &self.terms.message()?, &self.signature)
     }
 }
-fn verify(issuer: &str, message: &[u8], sig: &str) -> Result<()> {
+pub(crate) fn verify(issuer: &str, message: &[u8], sig: &str) -> Result<()> {
     let deny = || AccessError::Forbidden;
     let raw = issuer.strip_prefix("key:").ok_or_else(deny)?;
     let mut bytes = [0; 32];
@@ -313,7 +313,7 @@ fn read(db: &Store, key: &str) -> Result<(u32, Boundary)> {
     }
 }
 
-fn now() -> Result<i64> {
+pub(crate) fn now() -> Result<i64> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| AccessError::Storage)?

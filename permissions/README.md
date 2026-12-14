@@ -92,3 +92,17 @@ when held by the lease. Unrelated scopes remain live.
 
 See [the native decision matrix](examples/authority_matrix.rs),
 [authority tests](tests/authority.rs) and [Lean suite](formal/README.md).
+
+### Group registration
+
+Mount registration::registration::Registration with a Registry whose two
+checks verify the direct administrator and the continuing authority of the
+grant issuer in that group. Configure PLEXUS_DATA for durable storage.
+Use with_agent_check for session transports only after verifying an
+unrestricted key session. The default expects a direct authenticated key.
+Limit access to hosts(group) to authorized directory readers.
+
+Axon documents the pinned TLS workflow. Allow is limited to 1–100 uses
+and one day. Cancel stops further registrations. Detach removes a host
+and cancels its originating grant. Workload enforcement must separately
+invalidate access upon removal. Neither operation issues workload grants.
