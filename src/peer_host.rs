@@ -501,7 +501,7 @@ impl RunningPeers {
         self.addresses.get(authority).copied()
     }
     pub fn peer<T: PeerInterface>(&self, name: &str) -> Result<Peer<T>, Failure> {
-        self.bindings.resolve(Some(name))
+        self.bindings.resolve(Some(name), None)
     }
     pub fn is_ready(&self) -> bool {
         self.bindings.check().is_ok()

@@ -138,6 +138,7 @@ impl ContextKeys {
 /// Connection identity and validated path keys for one local invocation.
 #[doc(hidden)]
 pub struct CallContext {
+    pub(crate) chain: Option<crate::peer_access::Chain>,
     pub(crate) peers: Option<std::sync::Arc<crate::bindings::Bindings>>,
     pub(crate) input: Option<crate::RawInput>,
     caller: Option<Caller>,
@@ -146,7 +147,7 @@ pub struct CallContext {
 
 impl CallContext {
     pub(crate) fn new(caller: Option<Caller>, keys: ContextKeys) -> Self {
-        Self { caller, keys, input: None, peers: None }
+        Self { chain: None, caller, keys, input: None, peers: None }
     }
 
     /// Take the streamed input of this call. Polling it grants the first
@@ -166,7 +167,7 @@ impl CallContext {
     }
 
     pub fn peer<T: crate::PeerInterface>(&self) -> Result<crate::Peer<T>, Failure> {
-        self.peers.as_ref().ok_or_else(|| failure("unavailable", "activation has no peer bindings"))?.resolve(None)
+        self.peers.as_ref().ok_or_else(|| failure("unavailable", "activation has no peer bindings"))?.resolve(None, self.chain.as_ref())
     }
 
     pub fn caller(&self) -> Option<&Caller> {

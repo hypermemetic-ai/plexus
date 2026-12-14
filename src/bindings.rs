@@ -44,6 +44,7 @@ impl<T: PeerInterface> Deref for Peer<T> {
 #[derive(Default)]
 pub(crate) struct Bindings {
     pub(crate) root: String,
+    pub(crate) edges: BTreeMap<String, Arc<crate::peer_access::Edge>>,
     pub(crate) slots: BTreeMap<String, Slot>,
     pub(crate) required: Vec<String>,
 }
@@ -91,7 +92,11 @@ impl Bindings {
         Ok(single)
     }
 
-    pub(crate) fn resolve<T: PeerInterface>(&self, name: Option<&str>) -> Result<Peer<T>, Failure> {
+    pub(crate) fn resolve<T: PeerInterface>(
+        &self,
+        name: Option<&str>,
+        chain: Option<&crate::peer_access::Chain>,
+    ) -> Result<Peer<T>, Failure> {
         let interface = PeerDependency::of::<T>();
         let (name, binding) = match name {
             Some(name) => (
@@ -105,9 +110,16 @@ impl Bindings {
                 .provider(interface)?
                 .ok_or_else(|| unavailable(interface.namespace))?,
         };
-        let connection = lock(&binding.live)
+        let mut connection = lock(&binding.live)
             .clone()
             .ok_or_else(|| unavailable(name))?;
+        if let Some(edge) = self.edges.get(name) {
+            let parent = chain.cloned().ok_or_else(crate::peer_access::denied)?;
+            connection.authority = Some(Arc::new(crate::peer_access::Outbound {
+                edge: edge.clone(),
+                parent,
+            }));
+        }
         Ok(Peer(T::client(connection)))
     }
 }

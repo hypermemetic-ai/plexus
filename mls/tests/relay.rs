@@ -432,6 +432,16 @@ async fn grouped_applications_own_the_mls_link() {
         let (a, b) = tokio::sync::oneshot::channel();
         let kiln = plexus::main([Kiln])
             .peer::<Studio>("kiln", machine)
+            .grant_peer::<Studio>("kiln", |call|{
+                assert_eq!(call.origin.unwrap().principal(),"user:ada");
+                assert_eq!(call.method,"studio.who");
+                Ok(plexus::PeerLease::until(std::future::pending()))
+            })
+            .accept_peer::<Studio>("kiln", |call|{
+                assert!(call.origin.unwrap().principal().starts_with("key:"));
+                assert_eq!(call.method,"kiln.fire");
+                Ok(plexus::PeerLease::until(std::future::pending()))
+            })
             .with_listener(move |host| async move {
                 assert!(a.send(ready::<Studio>("kiln", host).await).is_ok());
                 std::future::pending().await
@@ -440,6 +450,16 @@ async fn grouped_applications_own_the_mls_link() {
         let machine_key = world.machine.principal();
         let studio = plexus::main([Studio])
             .peer::<Kiln>("studio", member)
+            .grant_peer::<Kiln>("studio", |call|{
+                assert_eq!(call.origin.unwrap().principal(),"user:ada");
+                assert_eq!(call.method,"kiln.fire");
+                Ok(plexus::PeerLease::until(std::future::pending()))
+            })
+            .accept_peer::<Kiln>("studio", |call|{
+                assert!(call.origin.unwrap().principal().starts_with("key:"));
+                assert_eq!(call.method,"studio.who");
+                Ok(plexus::PeerLease::until(std::future::pending()))
+            })
             .with_listener(move |host| async move {
                 let user = ready::<Kiln>("studio", host).await;
                 let other = b.await.unwrap();

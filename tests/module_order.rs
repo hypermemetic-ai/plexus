@@ -11,6 +11,7 @@ const ORDER: &[&str] = &[
     "credit",
     "channel",
     "input",
+    "peer_access",
     "connection",
     "activation",
     "bindings",

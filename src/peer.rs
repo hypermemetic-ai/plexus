@@ -162,7 +162,8 @@ fn link(
     let (out, sending) = mpsc::channel::<Bytes>(32);
     let (mut replies, caller) = endpoint(out.clone(), wire.binary_input);
     let (mut requests, callee) = endpoint(out, wire.binary_input);
-    let (connection, calling) = Connection::numbered(caller, Some(expects), first, 2);
+    let (mut connection, calling) = Connection::numbered(caller, Some(expects), first, 2);
+    connection.remote = Some(principal.principal().into());
     let drive = async move {
         let serving = server.serve_as(callee, principal);
         let read = async move {

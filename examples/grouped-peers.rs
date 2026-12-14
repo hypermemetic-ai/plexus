@@ -29,5 +29,12 @@ mod studio {
 }
 
 fn main() -> std::io::Result<()> {
-    plexus::main(plexus::activations![Studio, Kiln]).run()
+    plexus::main(plexus::activations![Studio, Kiln])
+        .grant_peer::<Kiln>("studio", |call| {
+            if call.method != "kiln.fire" {
+                return Err(plexus::fail("forbidden", "only fire is granted", ()));
+            }
+            Ok(plexus::PeerLease::until(std::future::pending()))
+        })
+        .run()
 }

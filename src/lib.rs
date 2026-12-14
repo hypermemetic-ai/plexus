@@ -66,6 +66,8 @@ mod input;
 pub use input::{Input, RawInput};
 #[cfg(feature = "tokio")]
 mod listener;
+mod peer_access;
+pub use peer_access::{PeerCall, PeerLease};
 mod connection;
 pub mod peer;
 pub use peer::{Link, Side, Transport};

@@ -230,9 +230,19 @@ async fn a_provider_can_serve_a_group_without_a_reverse_dependency() {
     join(&s, &k);
     let provider = plexus::main([Kiln])
         .offer::<Studio>("kiln", kiln_side)
+        .accept_peer::<Studio>("kiln", |call| {
+            assert_eq!(call.origin.unwrap().principal(), STUDIO);
+            assert_eq!(call.method, "kiln.fire");
+            Ok(plexus::PeerLease::until(std::future::pending()))
+        })
         .with_listener(|_| std::future::pending());
     let consumer = plexus::main([Studio])
         .peer::<Kiln>("studio", studio_side)
+        .grant_peer::<Kiln>("studio", |call| {
+            assert_eq!(call.destination, KILN);
+            assert_eq!(call.services[0].principal(), "activation:studio");
+            Ok(plexus::PeerLease::until(std::future::pending()))
+        })
         .with_listener(|host| async move {
             while !host.peer_connected::<Kiln>("studio") {
                 tokio::task::yield_now().await;
@@ -276,6 +286,13 @@ async fn an_offer_never_publishes_sibling_roots() {
         plexus::namespace("private", Kiln)
     ])
     .offer::<Studio>("kiln", transport)
+    .accept_peer::<Studio>("kiln", |call| {
+        assert_eq!(call.origin.unwrap().principal(), STUDIO);
+        if call.method == "kiln.fire" && call.params.unwrap().get() != r#"{"degrees":100}"# {
+            return Err(plexus::fail("forbidden", "outside grant", ()));
+        }
+        Ok(plexus::PeerLease::until(std::future::pending()))
+    })
     .with_listener(|_| std::future::pending());
     let probe = async {
         let mut client = plexus::Server::new();
@@ -291,6 +308,13 @@ async fn an_offer_never_publishes_sibling_roots() {
         .unwrap();
         tokio::spawn(driver);
         let args = serde_json::json!({"degrees":100});
+        assert_eq!(
+            peer.call("kiln.fire", serde_json::json!({"degrees":101}))
+                .await
+                .unwrap_err()
+                .code(),
+            Some("forbidden")
+        );
         assert!(peer.call("kiln.fire", &args).await.is_ok());
         assert_eq!(
             peer.call("private.fire", args).await.unwrap_err().code(),

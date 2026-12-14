@@ -552,3 +552,41 @@ impl Book {
         Ok(lease)
     }
 }
+
+impl Book {
+    /// A policy for Application::grant_peer / accept_peer. The target covers
+    /// the serialized arguments and whether the operation consumes an upload.
+    /// The runtime separately bounds every lease by the parent invocation.
+    pub fn peer_policy(
+        &self,
+        group: impl Into<String>,
+        session: impl Fn(&Caller) -> Option<Lease> + Send + Sync + 'static,
+    ) -> impl Fn(&plexus::PeerCall<'_>) -> std::result::Result<plexus::PeerLease, plexus::Failure>
+    + Send
+    + Sync
+    + 'static {
+        let group = group.into();
+        let book = self.clone();
+        move |call| {
+            let deny = || plexus::fail("forbidden", "peer grant denied", ());
+            let origin = call.origin.ok_or_else(deny)?;
+            let mut ctx = AuthorityContext::new(origin, session(origin).ok_or_else(deny)?);
+            for service in call.services {
+                ctx.include(service);
+            }
+            let arguments = call
+                .params
+                .map(|raw| serde_json::from_str::<Value>(raw.get()))
+                .transpose()
+                .map_err(|_| deny())?;
+            let scope = Scope {
+                group: group.clone(),
+                host: call.destination.into(),
+                method: call.method.into(),
+                target: serde_json::json!({"params":arguments,"input":call.input}),
+            };
+            let lease = book.authorize(&ctx, &scope, &[]).map_err(|_| deny())?;
+            Ok(plexus::PeerLease::until(lease.revoked()))
+        }
+    }
+}
