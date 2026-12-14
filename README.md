@@ -71,8 +71,19 @@ sends only the wire arguments. The application owns the connection.
 See [grouped-peers](examples/grouped-peers.rs) for the complete local example.
 
 ```rust
-plexus::main(plexus::activations![Studio, Kiln]).run()
+plexus::main(plexus::activations![Studio, Kiln])
+    .grant_peer::<Kiln>("studio", book.peer_policy("team", session))
+    .run()?;
 ```
+
+Each declared dependency now needs an explicit outgoing grant. Startup rejects
+missing, duplicate and unused grants. Here `book` is a configured
+[permission book](permissions/README.md) and `session` looks up a live
+lease for the authenticated caller. Every open checks the caller and each
+service in the local call chain. Ending a request invalidates its injected
+clients. A custom policy receives a `PeerCall` and must return a `PeerLease`
+or a denial. The policy decides how to handle unauthenticated callers.
+The standalone `PeerHost` API is outside this application policy.
 
 Before opening listeners, Plexus reads each root's `Serve::PEER_INJECTIONS`.
 Inspect this plan with `app.activations().peer_requirements()`. Local providers
@@ -91,15 +102,21 @@ knows its own end of this link. The kiln can serve a studio without declaring a 
 // On the machine, use the enrolled member's principal.
 plexus::main([Kiln])
     .offer::<Studio>("kiln", machine.peer(&studio_principal))
+    .accept_peer::<Studio>("kiln", book.peer_policy("team", peer_session))
     .run()?;
 
 // On the member, use the joined group.
 plexus::main([Studio])
     .peer::<Kiln>("studio", member)
+    .grant_peer::<Kiln>("studio", book.peer_policy("team", session))
     .run()?;
 ```
 
-If both services declare peers for callbacks, use `.peer` on both ends as in
+The receiver checks the authenticated endpoint as its own principal.
+The sending application enforces the user and service chain locally.
+No user assertion crosses this link. A consuming link denies callbacks
+unless the application adds an explicit `.accept_peer` policy.
+If both services declare peers for callbacks, configure both directions as in
 [the MLS relay test](mls/tests/relay.rs). An explicit transport takes precedence over local matching. Each endpoint
 exposes only its paired root. The transport establishes identity, then
 Plexus checks both interfaces and supervises reconnection. While offline,

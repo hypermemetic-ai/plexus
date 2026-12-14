@@ -27,9 +27,14 @@ pub fn main<I: MainInput>(input: I) -> I::Output {
 
 /// Serve an activation with the standard listeners and application-specific
 /// grant policy installed before the first connection.
-pub fn main_with<A: Serve>(activation: A, configure: impl FnOnce(&mut Server)) -> std::io::Result<()> {
+pub fn main_with<A: Serve>(
+    activation: A,
+    configure: impl FnOnce(&mut Server),
+) -> std::io::Result<()> {
     let listener = Listener::from_args(std::env::args().skip(1))?;
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
     let _entered = runtime.enter();
     let mut server = Server::new();
     serve(activation, &mut server);
@@ -80,6 +85,7 @@ impl MainInput for Activations {
         Application {
             roots: self,
             transports: Default::default(),
+            peer_grants: Default::default(),
             offers: Vec::new(),
             listeners: Vec::new(),
             configure: Vec::new(),
@@ -96,6 +102,7 @@ type Listen = Box<dyn FnOnce(Arc<Server>) -> BoxFuture<'static, io::Result<()>> 
 pub struct Application {
     roots: Activations,
     transports: crate::backbone::Transports,
+    peer_grants: crate::backbone::Policies,
     offers: Vec<crate::backbone::Offer>,
     configure: Vec<Setup>,
     listeners: Vec<Listen>,
@@ -114,11 +121,61 @@ impl Application {
         app
     }
 
+    /// Grant a named service access to a declared interface. The policy runs
+    /// at every outgoing open, including local calls and reconnects.
+    pub fn grant_peer<T: crate::PeerInterface>(
+        self,
+        source: &str,
+        policy: impl Fn(&crate::PeerCall<'_>) -> Result<crate::PeerLease, crate::Failure>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.peer_rule::<T>(source, false, Arc::new(policy))
+    }
+
+    /// Require a receiving policy for an offered root. A consuming link
+    /// without this permission accepts no callbacks from its remote.
+    pub fn accept_peer<T: crate::PeerInterface>(
+        self,
+        root: &str,
+        policy: impl Fn(&crate::PeerCall<'_>) -> Result<crate::PeerLease, crate::Failure>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.peer_rule::<T>(root, true, Arc::new(policy))
+    }
+
+    fn peer_rule<T: crate::PeerInterface>(
+        mut self,
+        root: &str,
+        inbound: bool,
+        policy: crate::peer_access::Policy,
+    ) -> Self {
+        let key = (root.to_owned(), T::NAMESPACE, T::HASH, inbound);
+        if self.peer_grants.insert(key, policy).is_some() {
+            return self.with_startup_error(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "duplicate peer grant",
+            ));
+        }
+        self
+    }
+
     /// Supply a transport for a declared `Peer<T>` on one root. Local peers
     /// are matched automatically. Transports authenticate both endpoints.
-    pub fn peer<T: crate::PeerInterface>(mut self, root: &str, over: impl crate::Transport) -> Self {
+    pub fn peer<T: crate::PeerInterface>(
+        mut self,
+        root: &str,
+        over: impl crate::Transport,
+    ) -> Self {
         let key = (root.to_owned(), T::NAMESPACE);
-        if self.transports.insert(key, (T::HASH, Box::new(over))).is_some() {
+        if self
+            .transports
+            .insert(key, (T::HASH, Box::new(over)))
+            .is_some()
+        {
             return self.with_startup_error(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 format!("duplicate peer {root} -> {}", T::NAMESPACE),
@@ -129,8 +186,13 @@ impl Application {
 
     /// Serve one root to a typed peer without injecting a reverse dependency.
     /// Each transport authenticates one remote endpoint.
-    pub fn offer<T: crate::PeerInterface>(mut self, root: &str, over: impl crate::Transport) -> Self {
-        self.offers.push((root.to_owned(), T::HASH, Box::new(over)));
+    pub fn offer<T: crate::PeerInterface>(
+        mut self,
+        root: &str,
+        over: impl crate::Transport,
+    ) -> Self {
+        self.offers
+            .push((root.to_owned(), T::NAMESPACE, T::HASH, Box::new(over)));
         self
     }
 
@@ -195,7 +257,13 @@ impl Application {
         for configure in self.configure {
             configure(&mut server);
         }
-        let (server, _links) = crate::backbone::connect(&self.roots, server, self.transports, self.offers)?;
+        let (server, _links) = crate::backbone::connect(
+            &self.roots,
+            server,
+            self.transports,
+            self.offers,
+            self.peer_grants,
+        )?;
         let mut listeners: Vec<_> = self
             .listeners
             .into_iter()

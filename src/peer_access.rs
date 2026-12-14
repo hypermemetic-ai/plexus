@@ -1,0 +1,147 @@
+//! Call-scoped peer authority. No caller or service list is taken from RPC arguments.
+use crate::{Caller, failure::failure};
+use futures::future::{self, BoxFuture, FutureExt, Shared};
+use plexus_proto::{Failure, Raw};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
+
+/// A new decision for an exact peer operation. On remote ingress the authenticated
+/// endpoint is the origin. User assertions in parameters have no authority.
+pub struct PeerCall<'a> {
+    pub origin: Option<&'a Caller>,
+    pub services: &'a [Caller],
+    pub destination: &'a str,
+    pub method: &'a str,
+    pub params: Option<&'a Raw>,
+    pub input: bool,
+}
+/// The application can limit a peer call by time, session or policy revision.
+#[derive(Clone)]
+pub struct PeerLease(Shared<BoxFuture<'static, ()>>);
+impl PeerLease {
+    pub fn until(end: impl std::future::Future<Output = ()> + Send + 'static) -> Self {
+        Self(end.boxed().shared())
+    }
+    pub async fn revoked(self) {
+        self.0.await
+    }
+    pub(crate) fn poll_revoked(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+        std::pin::Pin::new(&mut self.0).poll(cx)
+    }
+    pub(crate) fn live(&self) -> bool {
+        self.0.clone().now_or_never().is_none()
+    }
+    pub(crate) fn and(self, other: Self) -> Self {
+        Self::until(async move {
+            future::select(self.0, other.0).await;
+        })
+    }
+}
+pub(crate) fn denied() -> Failure {
+    failure("forbidden", "peer authority missing or ended")
+}
+pub(crate) type Policy = Arc<dyn Fn(&PeerCall<'_>) -> Result<PeerLease, Failure> + Send + Sync>;
+#[derive(Clone)]
+pub(crate) struct Chain {
+    pub origin: Option<Caller>,
+    pub services: Vec<Caller>,
+    pub lease: PeerLease,
+}
+pub(crate) type Admissions = Arc<Mutex<BTreeMap<u32, Chain>>>;
+pub(crate) struct Edge {
+    pub source: Caller,
+    pub target: &'static str,
+    pub policy: Policy,
+    pub local: Option<Admissions>,
+}
+pub(crate) struct Outbound {
+    pub edge: Arc<Edge>,
+    pub parent: Chain,
+}
+impl Outbound {
+    pub fn authorize(
+        &self,
+        remote: Option<&str>,
+        method: &str,
+        params: Option<&Raw>,
+        input: bool,
+    ) -> Result<Chain, Failure> {
+        let mut chain = self.parent.clone();
+        let e = &self.edge;
+        if !chain.lease.live()
+            || chain.services.len() >= 32
+            || method
+                .split_once('.')
+                .is_none_or(|(root, m)| root != e.target || m.is_empty() || m.contains('.'))
+        {
+            return Err(denied());
+        }
+        chain.services.push(e.source.clone());
+        let local = format!("activation:{}", e.target);
+        let destination = if e.local.is_some() {
+            &local
+        } else {
+            remote.filter(|s| !s.is_empty()).ok_or_else(denied)?
+        };
+        let lease = (e.policy)(&PeerCall {
+            origin: chain.origin.as_ref(),
+            services: &chain.services,
+            destination,
+            method,
+            params,
+            input,
+        })?;
+        chain.lease = chain.lease.and(lease);
+        if !chain.lease.live() {
+            return Err(denied());
+        }
+        Ok(chain)
+    }
+}
+#[cfg_attr(not(feature = "tokio"), allow(dead_code))]
+pub(crate) enum Inbound {
+    Local(Admissions),
+    Remote {
+        root: String,
+        policy: Option<Policy>,
+    },
+}
+impl Inbound {
+    pub(crate) fn take(
+        &self,
+        id: u32,
+        caller: Option<&Caller>,
+        method: &str,
+        params: Option<&Raw>,
+        input: bool,
+    ) -> Result<Chain, Failure> {
+        let chain = match self {
+            Self::Local(map) => crate::lock(map).remove(&id).ok_or_else(denied)?,
+            Self::Remote { root, policy } => {
+                let caller = caller
+                    .filter(|c| !c.forwarded() && !c.principal().is_empty())
+                    .ok_or_else(denied)?;
+                let policy = policy.as_ref().ok_or_else(denied)?;
+                let call = PeerCall {
+                    origin: Some(caller),
+                    services: std::slice::from_ref(caller),
+                    destination: root,
+                    method,
+                    params,
+                    input,
+                };
+                Chain {
+                    origin: Some(caller.clone()),
+                    services: vec![caller.clone()],
+                    lease: policy(&call)?,
+                }
+            }
+        };
+        if !chain.lease.live() {
+            return Err(denied());
+        }
+        Ok(chain)
+    }
+}

@@ -119,6 +119,7 @@ impl Drop for Receipt {
 /// [`serve`](Server::serve).
 #[derive(Default)]
 pub struct Server {
+    pub(crate) inbound: Option<crate::peer_access::Inbound>,
     monitor: Option<Monitor>,
     pub(crate) group: HashMap<String, Arc<crate::bindings::Bindings>>,
     #[cfg(feature = "tokio")]
@@ -705,11 +706,7 @@ impl Server {
                             return Err(io::Error::new(io::ErrorKind::InvalidData, "duplicate open call id"));
                         }
                         let invocation = Invocation { id, open, caller: caller.clone(), held, input };
-                        #[cfg(feature = "tokio")]
-                        let policy = server.policy_host.as_ref().unwrap_or(&server);
-                        #[cfg(not(feature = "tokio"))]
-                        let policy = &server;
-                        let ran = run(policy.clone(), server.open_routes()?, invocation, out.clone(), credit, calls.clone());
+                        let ran = run(server.clone(), server.open_routes()?, invocation, out.clone(), credit, calls.clone());
                         let _ = start.unbounded_send(Abortable::new(ran, registration).map(|_| ()).boxed());
                         stamp!((id, 0), Started);
                     }
@@ -835,6 +832,13 @@ async fn run(
     let send = |kind: Kind, body: &[u8]| sent.send(&send, kind, body);
     let mut receipt = Receipt(None);
     let dispatch = async {
+        // Admission belongs to this channel. Application-wide guards and
+        // further peer bindings belong to its policy host.
+        let channel = server;
+        #[cfg(feature = "tokio")]
+        let server = channel.policy_host.as_ref().unwrap_or(&channel).clone();
+        #[cfg(not(feature = "tokio"))]
+        let server = channel.clone();
         let (open, caller, ending) = server.grants.resolve(open, caller, held, |name, trusted, metadata| {
             match routes.methods.get(name) {
                 Some(method) if trusted && method.grant.is_some() => Ok(()),
@@ -843,13 +847,37 @@ async fn run(
                 _ => Err(failure("forbidden", "this peer may not forward the caller on this method")),
             }
         })?;
+        let inherited = channel.inbound.as_ref().map(|gate|
+            gate.take(id, caller.as_ref(), &open.method, open.params.as_ref(), open.input)
+        ).transpose()?;
         if let Some(monitor) = &server.monitor {
             receipt.0 = monitor(caller.as_ref(), &open.method, open.params.as_ref())?;
         }
+        let ending = match inherited.as_ref().map(|c| c.lease.clone()) {
+            None => ending,
+            Some(lease) => Some(async move {
+                if let Some(session) = ending {
+                    future::select(session, lease.revoked().boxed()).await;
+                } else { lease.revoked().await; }
+            }.boxed()),
+        };
         let answer = async {
             let given = open.params;
             let params = given.clone().unwrap_or_else(|| raw(&serde_json::Map::new()).expect("{} is JSON"));
             let (handler, mut context) = routes.find(&server, &open.method, caller, open.input, None).await?;
+            // Keep the lifetime on the invocation, even if a handler saves
+            // its generated client or returns a stream that outlives setup.
+            let _invocation = if context.peers.as_ref().is_some_and(|p| !p.edges.is_empty()) {
+                let (held, closed) = futures::channel::oneshot::channel::<()>();
+                let lifetime = crate::PeerLease::until(closed.map(|_| ()));
+                context.chain = Some(match inherited {
+                    Some(mut chain) => { chain.lease = chain.lease.and(lifetime); chain }
+                    None => crate::peer_access::Chain {
+                        origin: context.caller().cloned(), services: Vec::new(), lease: lifetime,
+                    },
+                });
+                Some(held)
+            } else { None };
             context.input = input;
             match handler {
                 Handler::One(f) | Handler::Reflect(f) => match caught(f(params, context)).await.and_then(|answer| answer) {

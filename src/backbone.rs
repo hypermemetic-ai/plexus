@@ -3,6 +3,7 @@
 use crate::{
     Activations, Caller, Connection, Server, Transport,
     bindings::{Bindings, Slot},
+    peer_access::{Edge, Inbound, Policy},
     peer_host::{Target, supervise},
     server::LiveRoutes,
 };
@@ -11,7 +12,8 @@ use tokio::{sync::watch, task::JoinSet};
 
 pub(crate) type Transports = BTreeMap<(String, &'static str), (&'static str, Box<dyn Transport>)>;
 
-pub(crate) type Offer = (String, &'static str, Box<dyn Transport>);
+pub(crate) type Policies = BTreeMap<(String, &'static str, &'static str, bool), Policy>;
+pub(crate) type Offer = (String, &'static str, &'static str, Box<dyn Transport>);
 
 struct View {
     roots: Activations,
@@ -46,11 +48,12 @@ impl View {
         })
     }
 
-    fn serve(self, host: &Arc<Server>) -> Arc<Server> {
+    fn serve(self, host: &Arc<Server>, inbound: Inbound) -> Arc<Server> {
         let hash = self.hash.clone();
         let mut view = Server::live(self);
         view.hello(&hash);
         view.use_host(host);
+        view.inbound = Some(inbound);
         Arc::new(view)
     }
 }
@@ -64,6 +67,7 @@ pub(crate) fn connect(
     mut host: Server,
     mut transports: Transports,
     offers: Vec<Offer>,
+    mut policies: Policies,
 ) -> io::Result<(Arc<Server>, JoinSet<()>)> {
     let mut links = Vec::new();
     for (source, needs) in roots.peer_requirements() {
@@ -101,6 +105,39 @@ pub(crate) fn connect(
                     (view, None)
                 }
             };
+            let grant = policies
+                .remove(&(source.clone(), name, interface.hash, false))
+                .ok_or_else(|| invalid(format!("missing peer grant {source} -> {name}")))?;
+            let registry = roots.clone();
+            let registered = roots.peer_root(&source)?;
+            let caller = source.clone();
+            let local = transport
+                .is_none()
+                .then(crate::peer_access::Admissions::default);
+            let inbound = match &local {
+                Some(records) => Inbound::Local(records.clone()),
+                None => Inbound::Remote {
+                    root: format!("activation:{source}"),
+                    policy: policies.remove(&(source.clone(), name, interface.hash, true)),
+                },
+            };
+            bindings.edges.insert(
+                name.into(),
+                Arc::new(Edge {
+                    source: Caller::new(format!("activation:{source}")),
+                    target: name,
+                    local,
+                    policy: Arc::new(move |call| {
+                        if !registry
+                            .peer_root(&caller)
+                            .is_ok_and(|s| Arc::ptr_eq(&s, &registered))
+                        {
+                            return Err(crate::peer_access::denied());
+                        }
+                        grant(call)
+                    }),
+                }),
+            );
             bindings.slots.insert(
                 name.into(),
                 Slot {
@@ -111,6 +148,7 @@ pub(crate) fn connect(
             );
             links.push((
                 source.clone(),
+                inbound,
                 view,
                 transport,
                 Target {
@@ -124,18 +162,28 @@ pub(crate) fn connect(
     if let Some(((source, name), _)) = transports.first_key_value() {
         return Err(invalid(format!("undeclared peer {source} -> {name}")));
     }
-    for (name, hash, transport) in offers {
+    for (name, namespace, hash, transport) in offers {
         let view = View::new(roots, &name)?;
         let target = Target {
             hash,
             live: Default::default(),
         };
-        links.push((name, view, Some(transport), target));
+        let policy = policies
+            .remove(&(name.clone(), namespace, hash, true))
+            .ok_or_else(|| invalid(format!("missing peer acceptance {namespace} -> {name}")))?;
+        let inbound = Inbound::Remote {
+            root: format!("activation:{name}"),
+            policy: Some(policy),
+        };
+        links.push((name, inbound, view, Some(transport), target));
+    }
+    if let Some(((root, name, ..), _)) = policies.first_key_value() {
+        return Err(invalid(format!("unused peer grant {root} / {name}")));
     }
     let host = Arc::new(host);
     let mut tasks = JoinSet::new();
-    for (source, view, transport, target) in links {
-        let server = view.serve(&host);
+    for (source, inbound, view, transport, target) in links {
+        let server = view.serve(&host, inbound);
         if let Some(transport) = transport {
             tasks.spawn(supervise(transport, target, server, watch::channel(()).0));
         } else {

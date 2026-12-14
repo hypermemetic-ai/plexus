@@ -78,6 +78,8 @@ enum Event {
 /// The caller's end of a channel. Clones share it.
 #[derive(Clone)]
 pub struct Connection {
+    pub(crate) authority: Option<Arc<crate::peer_access::Outbound>>,
+    pub(crate) remote: Option<Arc<str>>,
     shared: Arc<Shared>,
 }
 
@@ -258,7 +260,7 @@ impl Connection {
         // Ended (`Connection::end`), it stops where it is: dropped, it drops
         // every call's slot, which closes each inbox.
         let drive = Abortable::new(drive, stopped).map(|ran| ran.unwrap_or(Ok(())));
-        (Connection { shared }, drive)
+        (Connection { shared, authority: None, remote: None }, drive)
     }
 
     /// End the connection now: every call open on it ends with `failure`
@@ -406,6 +408,9 @@ impl Connection {
         if self.shared.ended.get().is_some() {
             return Err(self.shared.closed());
         }
+        let chain = self.authority.as_ref().map(|gate|
+            gate.authorize(self.remote.as_deref(), method, params.as_ref(), input.is_some())
+        ).transpose().map_err(Error::Failed)?;
         let inbox = Arc::new(Inbox::default());
         // Zero marks exhaustion. Never reuse an ID while a previous call may be live.
         let id = self.shared.next.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
@@ -425,7 +430,9 @@ impl Connection {
             let tell = self.shared.tell.clone();
             let binary = self.shared.binary_input.clone();
             let mut ordinal = 0u64;
+            let lease = chain.as_ref().map(|c| c.lease.clone());
             let pump = future::poll_fn(move |cx| {
+                if lease.as_ref().is_some_and(|l| !l.live()) { return Poll::Ready(()); }
                 let ended = upload.pump(cx, &byte_ack, |next| {
                     let end = match next {
                         Ok(Some(item)) => {
@@ -458,12 +465,36 @@ impl Connection {
         } else { None };
         self.shared.tell.unbounded_send(Told::Opened(id, slot)).map_err(|_| self.shared.closed())?;
         self.shared.open.fetch_add(1, Ordering::AcqRel);
-        let call = Open { id, inbox, taken: VecDeque::new(), shared: self.shared.clone(), done: false, stop_input };
+        let mut call = Open { id, inbox, taken: VecDeque::new(), shared: self.shared.clone(), done: false, stop_input, guard: None };
         let open = plexus_proto::Open { method: method.to_owned(), params, input: with_input };
+        let watcher = if let Some(chain) = chain {
+            let records = self.authority.as_ref().and_then(|gate| gate.edge.local.clone());
+            let lease = chain.lease.clone();
+            if let Some(map) = &records { lock(map).insert(id, chain); }
+            let (abort, stop) = AbortHandle::new_pair();
+            let cancelled = Arc::new(AtomicBool::new(false));
+            call.guard = Some(Guard { lease, abort, records, cancelled });
+            Some(stop)
+        } else { None };
         if !self.shared.send(Frame { call: CallId(id), seq: 0, body: Body::Open(open) }) {
             return Err(self.shared.closed());
         }
-        stamp!((id, 0), OpenQueued);
+        // Queue the open before scheduling cancellation on the driver.
+        if let (Some(g), Some(stop)) = (&call.guard, watcher) {
+            let shared = Arc::downgrade(&self.shared);
+            let upload = call.stop_input.clone();
+            let cancelled = g.cancelled.clone();
+            let lease = g.lease.clone();
+            let watch = async move {
+                lease.revoked().await;
+                if let Some(abort) = upload { abort.abort(); }
+                if let Some(shared) = shared.upgrade() {
+                    cancel(&shared, id, Some(&cancelled));
+                }
+            };
+            self.shared.uploads.unbounded_send(Abortable::new(watch, stop).map(|_| ()).boxed())
+                .map_err(|_| self.shared.closed())?;
+        }
         Ok(call)
     }
 }
@@ -669,8 +700,22 @@ async fn drive(
 /// How many frames the driver reads before it steps aside.
 const RUN: u32 = 256;
 
+fn cancel(shared: &Shared, id: u32, sent: Option<&AtomicBool>) {
+    if sent.is_some_and(|s| s.swap(true, Ordering::AcqRel)) { return; }
+    let _ = shared.tell.unbounded_send(Told::Gone(id));
+    shared.send(Frame { call: CallId(id), seq: 0, body: Body::Cancel });
+}
+
+struct Guard {
+    cancelled: Arc<AtomicBool>,
+    lease: crate::PeerLease,
+    abort: AbortHandle,
+    records: Option<crate::peer_access::Admissions>,
+}
+
 /// A call that is open. Dropped before its end, it cancels.
 struct Open {
+    guard: Option<Guard>,
     stop_input: Option<AbortHandle>,
     id: u32,
     inbox: Arc<Inbox>,
@@ -683,6 +728,10 @@ struct Open {
 impl Open {
     /// The next event, or `None` once the inbox is closed and empty.
     fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<Option<Event>> {
+        if let Some(g) = &mut self.guard && g.lease.poll_revoked(cx).is_ready() {
+            cancel(&self.shared, self.id, Some(&g.cancelled));
+            return Poll::Ready(Some(Event::End(Err(crate::peer_access::denied()))));
+        }
         if let Some(event) = self.taken.pop_front() {
             return Poll::Ready(Some(event));
         }
@@ -712,13 +761,16 @@ impl Open {
 
 impl Drop for Open {
     fn drop(&mut self) {
+        if let Some(g) = &self.guard {
+            g.abort.abort();
+            if let Some(map) = &g.records { lock(map).remove(&self.id); }
+        }
         if let Some(abort) = &self.stop_input { abort.abort(); }
         if self.done {
             return;
         }
         self.shared.open.fetch_sub(1, Ordering::AcqRel);
-        let _ = self.shared.tell.unbounded_send(Told::Gone(self.id));
-        self.shared.send(Frame { call: CallId(self.id), seq: 0, body: Body::Cancel });
+        cancel(&self.shared, self.id, self.guard.as_ref().map(|g| g.cancelled.as_ref()));
     }
 }
 

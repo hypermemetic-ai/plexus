@@ -106,3 +106,38 @@ Axon documents the pinned TLS workflow. Allow is limited to 1–100 uses
 and one day. Cancel stops further registrations. Detach removes a host
 and cancels its originating grant. Workload enforcement must separately
 invalidate access upon removal. Neither operation issues workload grants.
+
+## Service permissions in Plexus main
+
+Use one policy per registered source and destination interface. In
+[the three-service test](tests/service.rs), Desk calls Report and Report
+calls Archive. The application supplies a session lookup that returns
+`None` for unknown or expired identities and a live `Lease` otherwise.
+
+```rust
+plexus::main(activations![Desk, Report, archive])
+    .grant_peer::<Report>("desk", book.peer_policy("team", session))
+    .grant_peer::<Archive>("report", book.peer_policy("team", session))
+    .run()?;
+```
+
+The book checks each opening against its trusted ceiling and exact scope.
+For a read of file 1, configure the following direct permissions in group
+`team`. Both targets are `{"params":{"file":1},"input":false}`.
+
+| Host | Method | Required principals |
+| --- | --- | --- |
+| activation:report | report.read | user:ada, activation:desk |
+| activation:archive | archive.read | user:ada, activation:desk, activation:report |
+
+The destination still checks its own method guards against the immediate
+caller. Upstream revocation ends downstream work. The target covers the
+opening arguments and the presence of streamed input. A receiver that
+needs content restrictions must validate the input items separately.
+
+On an outgoing remote call the host is the authenticated remote principal.
+Register an incoming policy with `.accept_peer::<Remote>("local_root", ...)`.
+Its host is `activation:local_root` and its caller is the authenticated peer.
+Use the transport identity to look up its lease. The receiver trusts the
+sending process to enforce its local actor chain. Use a separately verified
+delegation if the receiver needs independent proof of the original user.
