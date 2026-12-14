@@ -65,7 +65,7 @@ use webrtc::{
         packetizer::{Packetizer, new_packetizer},
         sequence::new_random_sequencer,
     },
-    track::track_local::{TrackLocalWriter, track_local_static_rtp::TrackLocalStaticRTP},
+    track::track_local::track_local_static_rtp::TrackLocalStaticRTP,
 };
 
 /// A send-only VP8 track scoped to one authenticated offer. Each call sends
@@ -88,7 +88,12 @@ impl Video {
         }
         for packet in self.packets.packetize(&data, 0).map_err(io::Error::other)? {
             self.track
-                .write_rtp(&packet)
+                .write_rtp_with_extensions(
+                    &packet,
+                    &[webrtc::rtp::extension::HeaderExtension::PlayoutDelay(
+                        Default::default(),
+                    )],
+                )
                 .await
                 .map_err(io::Error::other)?;
         }
@@ -486,6 +491,16 @@ async fn start(
             };
             let mut engine = MediaEngine::default();
             let registry = engine.register_default_codecs().and_then(|_| {
+                use webrtc::rtp_transceiver::rtp_codec::{
+                    RTCRtpHeaderExtensionCapability, RTPCodecType,
+                };
+                engine.register_header_extension(
+                    RTCRtpHeaderExtensionCapability {
+                        uri: "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay".into(),
+                    },
+                    RTPCodecType::Video,
+                    None,
+                )?;
                 register_default_interceptors(
                     webrtc::interceptor::registry::Registry::new(),
                     &mut engine,

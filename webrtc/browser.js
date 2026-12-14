@@ -44,6 +44,7 @@ export async function openDataChannel({ label, signal, rtc, exchange, attach, on
     if (onVideo) {
       peer.addEventListener("track", ({track, receiver}) => {
         if ("jitterBufferTarget" in receiver) receiver.jitterBufferTarget = videoBufferMs;
+        if (videoBufferMs === 0 && "playoutDelayHint" in receiver) receiver.playoutDelayHint = 0;
         if (track.kind === "video") onVideo(track);
       }, { signal: ended });
       peer.addTransceiver("video", { direction: "recvonly" });
@@ -164,6 +165,7 @@ export async function linkStats(peer) {
     if (row.type !== "inbound-rtp" || row.kind !== "video") continue;
     result.video = {
       bytes: row.bytesReceived, decoded: row.framesDecoded, dropped: row.framesDropped,
+      width: row.frameWidth, height: row.frameHeight,
       lost: row.packetsLost, jitterMs: Math.round(row.jitter * 1000),
       decodeMs: row.framesDecoded ? Math.round(row.totalDecodeTime * 1000 / row.framesDecoded) : null,
     };
