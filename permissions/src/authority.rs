@@ -59,6 +59,11 @@ pub struct AuthorityContext {
 }
 
 impl AuthorityContext {
+    /// The actor whose key must sign a relayed request.
+    pub fn principal(&self) -> &str {
+        &self.signer
+    }
+
     pub fn new(caller: &Caller, session: Lease) -> Self {
         let mut ctx = Self {
             signer: caller.principal().into(),

@@ -45,6 +45,7 @@ mod machine;
 mod member;
 mod state;
 pub mod wire;
+pub mod workload;
 
 pub use machine::{Attachment, Door, Inbox, Machine};
 pub use member::{Member, Relay, Timing, Watched};
