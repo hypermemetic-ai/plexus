@@ -395,7 +395,7 @@ impl Connection {
 
     pub(crate) fn pass_from(&self, method: &str, params: Option<Raw>, input: Option<Source>) -> Passed {
         match self.open(method, params, false, input) {
-            Ok(call) => Passed(Ok(call)),
+            Ok(call) => Passed { open: Ok(call), ending: None },
             Err(_) => Passed::failed(self.shared.gone()),
         }
     }
@@ -763,17 +763,39 @@ impl Stream for Items {
 }
 
 /// A call passed on ([`Connection::pass`]): its items, then its end.
-pub struct Passed(Result<Open, Option<Failure>>);
+pub struct Passed {
+    open: Result<Open, Option<Result<Raw, Failure>>>,
+    ending: Option<BoxFuture<'static, Failure>>,
+}
 
 impl Passed {
     /// A call that fails at once, with `failure`.
     pub fn failed(failure: Failure) -> Passed {
-        Passed(Err(Some(failure)))
+        Passed { open: Err(Some(Err(failure))), ending: None }
+    }
+
+    /// A locally projected answer, e.g. a caller-specific interface.
+    pub fn one(value: Raw) -> Passed {
+        Passed { open: Err(Some(Ok(value))), ending: None }
+    }
+
+    /// End the upstream call even while no items are being delivered.
+    /// Multiple layers may independently withdraw their authorization.
+    pub fn until(mut self, ending: BoxFuture<'static, Failure>) -> Self {
+        self.ending = Some(match self.ending.take() {
+            None => ending,
+            Some(previous) => async move {
+                match future::select(previous, ending).await {
+                    Either::Left((failure, _)) | Either::Right((failure, _)) => failure,
+                }
+            }.boxed(),
+        });
+        self
     }
 
     /// Say it may write `n` more items.
     pub fn grant(&self, n: u32) {
-        if let Ok(call) = &self.0 {
+        if let Ok(call) = &self.open {
             call.grant(n);
         }
     }
@@ -783,8 +805,18 @@ impl Stream for Passed {
     type Item = Result<Raw, Failure>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let call = match &mut self.0 {
-            Err(failure) => return Poll::Ready(failure.take().map(Err)),
+        if matches!(&self.open, Err(None)) || self.open.as_ref().is_ok_and(|call| call.done) {
+            return Poll::Ready(None);
+        }
+        if let Some(ending) = self.ending.as_mut() {
+            if let Poll::Ready(failure) = ending.as_mut().poll(cx) {
+                self.ending = None;
+                self.open = Err(None);
+                return Poll::Ready(Some(Err(failure)));
+            }
+        }
+        let call = match &mut self.open {
+            Err(answer) => return Poll::Ready(answer.take()),
             Ok(call) if call.done => return Poll::Ready(None),
             Ok(call) => call,
         };

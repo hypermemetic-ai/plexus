@@ -35,6 +35,12 @@ pub trait Activation: Send + Sync + 'static {
         }
     }
 
+    /// Per-caller discovery for a mount that implements selective routing.
+    /// Existing mounts keep their shared interface.
+    fn tree_for(&self, at: &str, _caller: Option<&Caller>) -> futures::future::BoxFuture<'static, Result<Vec<Place>, Failure>> {
+        self.tree(at)
+    }
+
     /// Every place it serves, with its hash, named under `at`, where it is
     /// held: what `_tree` lists for it.
     fn tree(&self, at: &str) -> futures::future::BoxFuture<'static, Result<Vec<Place>, Failure>>;

@@ -482,7 +482,7 @@ impl Server {
         if address == "_tree" {
             if input { return Err(failure("invalid-params", "_tree takes no input stream")); }
             let places = self.places.clone();
-            return Ok((Handler::One(Arc::new(move |_, _| tree(places.clone()).boxed())), CallContext::new(caller, ContextKeys::default())));
+            return Ok((Handler::One(Arc::new(move |_, ctx| tree(places.clone(), ctx.caller().cloned()).boxed())), CallContext::new(caller, ContextKeys::default())));
         }
         // The caller's own tier, and nobody else's: it takes no principal.
         if address == OPERATOR_CALL {
@@ -924,13 +924,13 @@ fn more(credit: &Credit) -> impl Future<Output = u32> + Unpin + '_ {
 /// `_tree`: every place, each child's asked of it now. A child that cannot
 /// be reached is listed at its own place, its hash unknown; the rest of the
 /// tree is as ever.
-async fn tree(places: Vec<Entry>) -> Result<Raw, Failure> {
+async fn tree(places: Vec<Entry>, caller: Option<Caller>) -> Result<Raw, Failure> {
     let mut out = Vec::new();
     for entry in places {
         match entry {
             Entry::Described(place) => out.push(place),
             Entry::Mounted(at, Mount::Child(..)) => out.push(Place { place: at, hash: None }),
-            Entry::Mounted(at, Mount::Activation(child)) => match child.tree(&at).await {
+            Entry::Mounted(at, Mount::Activation(child)) => match child.tree_for(&at, caller.as_ref()).await {
                 Ok(places) => out.extend(places),
                 Err(_) => out.push(Place { place: at, hash: None }),
             },
