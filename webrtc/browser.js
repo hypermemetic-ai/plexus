@@ -23,7 +23,7 @@ export async function leasedAnswer(stream, ended, stopped) {
 }
 
 // Attach synchronously before negotiation to catch the first greeting.
-export async function openDataChannel({ label, signal, rtc, exchange, attach, onVideo, timeout = 30000 }) {
+export async function openDataChannel({ label, signal, rtc, exchange, attach, onVideo, videoBufferMs = 0, timeout = 30000 }) {
   signal.throwIfAborted();
   const peer = new RTCPeerConnection(rtc);
   const lifetime = new AbortController();
@@ -43,7 +43,7 @@ export async function openDataChannel({ label, signal, rtc, exchange, attach, on
   try {
     if (onVideo) {
       peer.addEventListener("track", ({track, receiver}) => {
-        if ("jitterBufferTarget" in receiver) receiver.jitterBufferTarget = 0;
+        if ("jitterBufferTarget" in receiver) receiver.jitterBufferTarget = videoBufferMs;
         if (track.kind === "video") onVideo(track);
       }, { signal: ended });
       peer.addTransceiver("video", { direction: "recvonly" });
