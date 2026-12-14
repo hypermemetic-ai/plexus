@@ -1,33 +1,51 @@
 //! Compose a native activation and configure its authenticated peer dependencies.
+//!
+//! A peer is bound to a [`Transport`]: anything that yields a [`Link`], a
+//! channel and the principal it proved. Pinned TLS is one, built in under the
+//! `tls` feature (`dial`, and `accept`, whose listener picks a slot by the
+//! pin a caller proved).
+#[cfg(feature = "tls")]
+use crate::tls::{Dial, Identity, Listen};
 use crate::{
     Caller, Channel, Connection, Failure, Peer, PeerInterface, Serve, Server,
     bindings::{Bindings, Slot},
     lock,
-    peer::{self, Side},
-    tls::{Dial, Identity, Listen},
+    peer::{self, Link, Side, Transport},
 };
 use std::{
     collections::BTreeMap,
     io,
     net::SocketAddr,
-    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
+#[cfg(feature = "tls")]
+use std::{
+    future::Future,
+    path::{Path, PathBuf},
+    pin::Pin,
+};
+#[cfg(feature = "tls")]
+use tokio::{net::TcpListener, sync::Semaphore};
 use tokio::{
-    net::TcpListener,
-    sync::{Semaphore, watch},
+    sync::watch,
     task::JoinSet,
     time::{sleep, timeout},
 };
+
+/// How long a link, once its transport yields it, has to exchange peer offers;
+/// and how long a TLS dial has to connect.
+const HANDSHAKE: Duration = Duration::from_secs(10);
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
+#[cfg(feature = "tls")]
 /// An operator-controlled directory. A keystore://name identity reads name.key;
 /// a keystore://name peer pin reads name.pub, containing the public key: principal.
 pub struct PeerKeys(PathBuf);
+#[cfg(feature = "tls")]
 impl PeerKeys {
     pub fn new(directory: impl Into<PathBuf>) -> Self {
         Self(directory.into())
@@ -68,25 +86,41 @@ struct Target {
     live: Live,
 }
 enum Endpoint {
+    /// A TLS listener's slot, chosen by the pin a caller proved.
+    #[cfg(feature = "tls")]
     Accept(String, String, Target),
-    Dial(String, Dial, Target),
+    /// Any transport, `dial`'s pinned TLS among them.
+    Over(Box<dyn Transport>, Target),
 }
 
-/// A host serves one activation. Peers use its local identity for every outbound call.
+/// A host serves one activation. Under `tls`, pinned TLS peers use its local
+/// identity for every outbound call; a peer bound `over` a transport needs none.
 pub struct PeerHost {
     server: Server,
-    identity: Identity,
+    #[cfg(feature = "tls")]
+    identity: Option<Identity>,
     bindings: Bindings,
     injections: &'static [crate::PeerDependency],
     endpoints: Vec<Endpoint>,
 }
 impl PeerHost {
+    /// A host whose pinned TLS peers (`dial`, `accept`) prove `identity`.
+    #[cfg(feature = "tls")]
     pub fn new<A: Serve>(activation: A, identity: Identity) -> Self {
+        let mut host = Self::without_identity(activation);
+        host.identity = Some(identity);
+        host
+    }
+    /// A host with no TLS identity: its peers are bound `over` transports that
+    /// prove who is at each end themselves. Under `tls`, `dial` and `accept`
+    /// on it are refused, `InvalidInput`.
+    pub fn without_identity<A: Serve>(activation: A) -> Self {
         let mut server = Server::new();
         crate::serve(activation, &mut server);
         Self {
             server,
-            identity,
+            #[cfg(feature = "tls")]
+            identity: None,
             bindings: Bindings {
                 root: A::NAME.to_owned(),
                 ..Default::default()
@@ -94,6 +128,12 @@ impl PeerHost {
             injections: A::PEER_INJECTIONS,
             endpoints: Vec::new(),
         }
+    }
+    #[cfg(feature = "tls")]
+    fn identity(&self) -> io::Result<&Identity> {
+        self.identity
+            .as_ref()
+            .ok_or_else(|| invalid("pinned TLS needs an identity: PeerHost::new"))
     }
     /// Configure method grants, explicit child mounts or additional local methods before start.
     pub fn server_mut(&mut self) -> &mut Server {
@@ -159,10 +199,12 @@ impl PeerHost {
         let server = Arc::new(self.server);
         let (changed, _) = watch::channel(());
         let mut tasks = JoinSet::new();
+        #[cfg(feature = "tls")]
         let mut groups = BTreeMap::<String, BTreeMap<String, Target>>::new();
-        let mut dials = Vec::new();
+        let mut links = Vec::new();
         for endpoint in self.endpoints {
             match endpoint {
+                #[cfg(feature = "tls")]
                 Endpoint::Accept(addr, pin, target) => {
                     if groups
                         .entry(addr)
@@ -173,21 +215,26 @@ impl PeerHost {
                         return Err(invalid("one listener cannot bind the same peer key twice"));
                     }
                 }
-                Endpoint::Dial(url, dial, target) => dials.push((url, dial, target)),
+                Endpoint::Over(transport, target) => links.push((transport, target)),
             }
         }
+        #[allow(unused_mut)]
         let mut addresses = BTreeMap::new();
+        #[cfg(feature = "tls")]
         let mut listeners = Vec::new();
+        #[cfg(feature = "tls")]
         for (authority, targets) in groups {
-            let listen = Arc::new(Listen::new(
-                &self.identity,
-                targets.keys().map(String::as_str),
-            )?);
+            let identity = self
+                .identity
+                .as_ref()
+                .ok_or_else(|| invalid("pinned TLS needs an identity: PeerHost::new"))?;
+            let listen = Arc::new(Listen::new(identity, targets.keys().map(String::as_str))?);
             let targets = Arc::new(targets);
             let tcp = TcpListener::bind(&authority).await?;
             addresses.insert(authority, tcp.local_addr()?);
             listeners.push((tcp, listen, targets));
         }
+        #[cfg(feature = "tls")]
         for (tcp, listen, targets) in listeners {
             let (server, changed) = (server.clone(), changed.clone());
             tasks.spawn(async move {
@@ -219,7 +266,7 @@ impl PeerHost {
                                 .ok_or_else(|| invalid("unexpected peer principal"))?;
                             bind(wire, pin, Side::Accept, server, target, &changed).await
                         };
-                        let result = timeout(Duration::from_secs(10), handshake).await;
+                        let result = timeout(HANDSHAKE, handshake).await;
                         drop(permit);
                         if let Ok(Ok((lease, driver))) = result {
                             let _lease = lease;
@@ -229,18 +276,27 @@ impl PeerHost {
                 }
             });
         }
-        for (url, dial, target) in dials {
+        for (transport, target) in links {
             let (server, changed) = (server.clone(), changed.clone());
             tasks.spawn(async move {
                 let mut retry = Duration::from_millis(150);
                 loop {
-                    let handshake = async {
-                        let (wire, pin) = dial.connect(&url).await?;
-                        bind(wire, pin, Side::Dial, server.clone(), &target, &changed).await
+                    // The transport decides how long the far end may be away;
+                    // the peer offers that follow have HANDSHAKE.
+                    let bound = match transport.link().await {
+                        Ok(Link {
+                            channel,
+                            principal,
+                            side,
+                        }) => timeout(
+                            HANDSHAKE,
+                            bind(channel, principal, side, server.clone(), &target, &changed),
+                        )
+                        .await
+                        .ok(),
+                        Err(_) => None,
                     };
-                    if let Ok(Ok((lease, driver))) =
-                        timeout(Duration::from_secs(10), handshake).await
-                    {
+                    if let Some(Ok((lease, driver))) = bound {
                         retry = Duration::from_millis(150);
                         let _ = driver.await;
                         drop(lease);
@@ -298,7 +354,16 @@ impl<T: PeerInterface> PeerBuilder<'_, T> {
         }
         Ok(())
     }
+    /// Bind this peer to any transport. `dial` and `accept` are this, with the TLS transport.
+    pub fn over(self, transport: impl Transport) -> io::Result<()> {
+        self.install(|target| Endpoint::Over(Box::new(transport), target))
+    }
+    /// Accept this peer on a pinned TLS listener at `url` (`wss://host:port/`),
+    /// shared with every peer accepted at the same address and told apart by
+    /// the key each proves.
+    #[cfg(feature = "tls")]
     pub fn accept(self, url: &str, pin: impl AsRef<str>) -> io::Result<()> {
+        self.host.identity()?;
         let uri = uri(url)?;
         if uri.path_and_query().is_some_and(|p| p.as_str() != "/") {
             return Err(invalid("accept URL must use the root path"));
@@ -308,12 +373,43 @@ impl<T: PeerInterface> PeerBuilder<'_, T> {
         let addr = format!("{}:{}", uri.host().unwrap(), uri.port_u16().unwrap_or(443));
         self.install(|target| Endpoint::Accept(addr, pin.into(), target))
     }
+    /// Dial this peer over pinned TLS at `url`, expecting the key `pin`:
+    /// `over` the built-in TLS transport.
+    #[cfg(feature = "tls")]
     pub fn dial(self, url: &str, pin: impl AsRef<str>) -> io::Result<()> {
         uri(url)?;
-        let dial = Dial::new(&self.host.identity, pin.as_ref())?;
-        self.install(|target| Endpoint::Dial(url.into(), dial, target))
+        let dial = Dial::new(self.host.identity()?, pin.as_ref())?;
+        self.over(TlsDial {
+            url: url.into(),
+            dial,
+        })
     }
 }
+
+/// Pinned TLS as a transport: a WebSocket dialed at `url`, the far end's key
+/// checked against the pin, this end allocating odd call IDs.
+#[cfg(feature = "tls")]
+struct TlsDial {
+    url: String,
+    dial: Dial,
+}
+#[cfg(feature = "tls")]
+impl Transport for TlsDial {
+    fn link(&self) -> Pin<Box<dyn Future<Output = io::Result<Link>> + Send + '_>> {
+        Box::pin(async move {
+            let (channel, principal) = timeout(HANDSHAKE, self.dial.connect(&self.url))
+                .await
+                .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+            Ok(Link {
+                channel,
+                principal,
+                side: Side::Dial,
+            })
+        })
+    }
+}
+
+#[cfg(feature = "tls")]
 fn uri(url: &str) -> io::Result<tungstenite::http::Uri> {
     let uri: tungstenite::http::Uri = url.parse().map_err(|_| invalid("invalid WSS URL"))?;
     if uri.scheme_str() != Some("wss")

@@ -11,8 +11,9 @@ name = "plexus"
 
 [features]
 # Off by default: a component (wasm32, no tokio) builds the core alone.
-# On: stdio and WebSocket channels, the test-kiln binary, and their tests.
-tokio = ["dep:tokio", "dep:tokio-util", "dep:tungstenite"]
+# On: stdio and WebSocket channels, a PeerHost over any Transport, the
+# test-kiln binary, and their tests.
+tokio = ["dep:tokio", "tokio/time", "tokio/sync", "dep:tokio-util", "dep:tungstenite"]
 # An activation's own SQLite database, `Store`: rusqlite in a process; in a
 # component the import plexus:store/sql, answered by the host's one SQLite
 # (engine/), so a component that stores needs no C compiler.
@@ -132,4 +133,8 @@ required-features = ["store"]
 
 [[test]]
 name = "ended"
+required-features = ["tokio"]
+
+[[test]]
+name = "peer_transport"
 required-features = ["tokio"]
