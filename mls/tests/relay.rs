@@ -356,3 +356,52 @@ async fn one_key_is_one_caller_over_pinned_wss_and_through_the_relay_and_one_gra
     .await
     .unwrap();
 }
+
+/// Mount a relayed activation under a different name. The verified caller
+/// remains the member that opened the link. The local route alone confers no grant.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mounted_child_uses_the_member_link_and_keeps_its_grant() {
+    use plexus::{Remote, Server, pair};
+    use std::sync::Arc;
+
+    timeout(Duration::from_secs(120), async {
+        let world = world(&["writer", "reader"]).await;
+        let counts = Counts::default();
+        let (_served, _) = serve_all(&world.machine, echo_server(&counts, Some(world.members[0].0.clone())));
+        for index in [0, 1] {
+            let member = world.member(index);
+            let remote = Remote::new(client(world.connect(&member).await), "echo");
+            let mut studio = Server::new();
+            studio.hello("73686f7000000001");
+            studio.mount("studio.device", Box::new(remote));
+            let (near, far) = pair();
+            tokio::spawn(Arc::new(studio).serve(far));
+            let (route, driver) = Connection::new(near, None);
+            tokio::spawn(driver);
+
+            let key = member.principal();
+            let who: (String, String, bool) = serde_json::from_str(route.call("studio.device.who", ()).await.unwrap().get()).unwrap();
+            assert_eq!(who, (key.clone(), key.clone(), false));
+            let result = route.call("studio.device.write", ()).await;
+            if index == 0 {
+                assert_eq!(serde_json::from_str::<String>(result.unwrap().get()).unwrap(), key);
+            } else {
+                assert_eq!(result.unwrap_err().code(), Some("forbidden"));
+            }
+
+            let mut ticks = route.stream("studio.device.tick", ()).unwrap();
+            assert_eq!(ticks.next().await.unwrap().unwrap().get(), "0");
+            drop(ticks);
+            timeout(Duration::from_secs(5), async {
+                while counts.dropped.load(Ordering::SeqCst) < index as u32 + 1 {
+                    sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .expect("the mounted route did not pass cancellation to the machine");
+        }
+        assert_eq!(counts.writes.load(Ordering::SeqCst), 1);
+    })
+    .await
+    .unwrap();
+}
