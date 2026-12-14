@@ -17,7 +17,7 @@ pub mod kiln {
     }
 }
 
-#[plexus::activation(injections(Peer<Kiln>))]
+#[plexus::activation]
 pub mod studio {
     use super::kiln::Kiln;
     use plexus::Peer;

@@ -79,6 +79,8 @@ impl MainInput for Activations {
     fn start(self) -> Application {
         Application {
             roots: self,
+            transports: Default::default(),
+            offers: Vec::new(),
             listeners: Vec::new(),
             configure: Vec::new(),
             startup_error: None,
@@ -93,6 +95,8 @@ type Listen = Box<dyn FnOnce(Arc<Server>) -> BoxFuture<'static, io::Result<()>> 
 #[must_use = "call .run() or .run_async() to serve the application"]
 pub struct Application {
     roots: Activations,
+    transports: crate::backbone::Transports,
+    offers: Vec<crate::backbone::Offer>,
     configure: Vec<Setup>,
     listeners: Vec<Listen>,
     startup_error: Option<io::Error>,
@@ -108,6 +112,26 @@ impl Application {
             }
         }
         app
+    }
+
+    /// Supply a transport for a declared `Peer<T>` on one root. Local peers
+    /// are matched automatically. Transports authenticate both endpoints.
+    pub fn peer<T: crate::PeerInterface>(mut self, root: &str, over: impl crate::Transport) -> Self {
+        let key = (root.to_owned(), T::NAMESPACE);
+        if self.transports.insert(key, (T::HASH, Box::new(over))).is_some() {
+            return self.with_startup_error(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("duplicate peer {root} -> {}", T::NAMESPACE),
+            ));
+        }
+        self
+    }
+
+    /// Serve one root to a typed peer without injecting a reverse dependency.
+    /// Each transport authenticates one remote endpoint.
+    pub fn offer<T: crate::PeerInterface>(mut self, root: &str, over: impl crate::Transport) -> Self {
+        self.offers.push((root.to_owned(), T::HASH, Box::new(over)));
+        self
     }
 
     /// Keep this handle to insert, replace and remove roots while the service runs.
@@ -171,7 +195,7 @@ impl Application {
         for configure in self.configure {
             configure(&mut server);
         }
-        let server = Arc::new(server);
+        let (server, _links) = crate::backbone::connect(&self.roots, server, self.transports, self.offers)?;
         let mut listeners: Vec<_> = self
             .listeners
             .into_iter()

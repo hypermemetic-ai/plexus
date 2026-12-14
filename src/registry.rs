@@ -12,6 +12,7 @@ type Install = Box<dyn FnOnce(&mut Server, &str) + Send>;
 pub struct Registration {
     name: String,
     install: Install,
+    needs: &'static [crate::PeerDependency],
 }
 
 /// Mount one instance under an explicit name in an activation collection.
@@ -20,6 +21,7 @@ pub struct Registration {
 pub fn namespace<A: Serve>(name: impl Into<String>, activation: A) -> Registration {
     Registration {
         name: name.into(),
+        needs: A::PEER_INJECTIONS,
         install: Box::new(move |server, at| activation.serve(server, at)),
     }
 }
@@ -29,6 +31,7 @@ pub fn namespace<A: Serve>(name: impl Into<String>, activation: A) -> Registrati
 pub fn hold(name: impl Into<String>, child: impl crate::Activation) -> Registration {
     Registration {
         name: name.into(),
+        needs: &[],
         install: Box::new(move |server, at| server.mount(at, Box::new(child))),
     }
 }
@@ -56,6 +59,7 @@ impl Runtime {
 
 // A root is initialized once across all catalog generations that contain it.
 struct Root {
+    needs: &'static [crate::PeerDependency],
     registration: Mutex<Option<Registration>>,
     server: OnceLock<Result<Arc<Server>, String>>,
 }
@@ -119,6 +123,7 @@ impl Activations {
         check_name(&registration.name)?;
         let name = registration.name.clone();
         let root = Arc::new(Root {
+            needs: registration.needs,
             registration: Mutex::new(Some(registration)),
             server: OnceLock::new(),
         });
@@ -140,6 +145,24 @@ impl Activations {
         check_exists(&state.current, &name, replace)?;
         change(state, &name, Some(root));
         Ok(())
+    }
+
+    /// Interfaces requested by each registered root. No activation code runs here.
+    pub fn peer_requirements(&self) -> BTreeMap<String, &'static [crate::PeerDependency]> {
+        lock(&self.state).current.roots.iter()
+            .filter(|(_, root)| !root.needs.is_empty())
+            .map(|(name, root)| (name.clone(), root.needs)).collect()
+    }
+
+    #[cfg(feature = "tokio")]
+    pub(crate) fn peer_root(&self, name: &str) -> io::Result<Arc<Server>> {
+        let (root, runtime) = {
+            let state = lock(&self.state);
+            let root = state.current.roots.get(name).cloned()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("missing peer {name}")))?;
+            (root, state.running.clone().unwrap_or_default())
+        };
+        root.get(&runtime).cloned()
     }
 
     /// Withdraw a root and all its descendants. Existing calls retain their handlers.

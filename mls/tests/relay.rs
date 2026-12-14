@@ -405,3 +405,57 @@ async fn a_mounted_child_uses_the_member_link_and_keeps_its_grant() {
     .await
     .unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn grouped_applications_own_the_mls_link() {
+    use kiln::Kiln;
+    use studio::Studio;
+
+    async fn ready<T: plexus::PeerInterface>(
+        root: &str,
+        host: std::sync::Arc<plexus::Server>,
+    ) -> Connection {
+        while !host.peer_connected::<T>(root) {
+            sleep(Duration::from_millis(10)).await;
+        }
+        let (a, b) = plexus::pair();
+        tokio::spawn(host.serve_as(b, plexus::Caller::new("user:ada")));
+        let (conn, driver) = Connection::new(a, None);
+        tokio::spawn(driver);
+        conn
+    }
+
+    timeout(Duration::from_secs(45), async {
+        let world = world(&["studio"]).await;
+        let member = world.member(0);
+        let machine = world.machine.peer(&member.principal());
+        let (a, b) = tokio::sync::oneshot::channel();
+        let kiln = plexus::main([Kiln])
+            .peer::<Studio>("kiln", machine)
+            .with_listener(move |host| async move {
+                assert!(a.send(ready::<Studio>("kiln", host).await).is_ok());
+                std::future::pending().await
+            });
+        let principal = member.principal();
+        let machine_key = world.machine.principal();
+        let studio = plexus::main([Studio])
+            .peer::<Kiln>("studio", member)
+            .with_listener(move |host| async move {
+                let user = ready::<Kiln>("studio", host).await;
+                let other = b.await.unwrap();
+                let value = text(&user, "studio.fire", serde_json::json!({"degrees":900})).await;
+                assert_eq!(value, format!("900 degrees for {principal}"));
+                assert_eq!(
+                    text(&other, "kiln.ask", serde_json::json!({})).await,
+                    machine_key
+                );
+                Ok(())
+            });
+        tokio::select! {
+            r=kiln.run_async()=>panic!("kiln exited {r:?}"),
+            r=studio.run_async()=>r.unwrap(),
+        }
+    })
+    .await
+    .unwrap();
+}

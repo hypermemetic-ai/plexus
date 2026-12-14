@@ -138,3 +138,11 @@ required-features = ["tokio"]
 [[test]]
 name = "peer_transport"
 required-features = ["tokio"]
+
+[[test]]
+name = "backbone"
+required-features = ["tokio"]
+
+[[example]]
+name = "grouped-peers"
+required-features = ["tokio"]

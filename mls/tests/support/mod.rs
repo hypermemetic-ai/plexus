@@ -72,13 +72,14 @@ impl Drop for Dropped {
     }
 }
 
-#[plexus::activation(roles(writer = ["write"]))]
+#[plexus::activation]
 pub mod echo {
     use super::{Counts, Dropped};
     use futures::{Stream, StreamExt};
     use plexus::Caller;
     use std::sync::atomic::Ordering;
 
+    roles! { groups change; writer = change; }
     pub struct Echo {
         counts: Counts,
     }
@@ -89,6 +90,7 @@ pub mod echo {
         }
 
         /// The caller as the server reads it: principal, peer, forwarded.
+        #[public]
         pub fn who(&self, caller: &Caller) -> (String, String, bool) {
             self.counts.who.fetch_add(1, Ordering::SeqCst);
             (
@@ -98,32 +100,38 @@ pub mod echo {
             )
         }
 
+        #[public]
         pub fn say(&self, text: String) -> String {
             text
         }
 
         /// Counted, then never answers.
+        #[public]
         pub async fn hang(&self) -> u32 {
             self.counts.hang.fetch_add(1, Ordering::SeqCst);
             futures::future::pending().await
         }
 
+        #[public]
         pub fn hangs(&self) -> u32 {
             self.counts.hang.load(Ordering::SeqCst)
         }
 
         /// Behind the grant `writer`.
+        #[group(change)]
         pub fn write(&self, caller: &Caller) -> String {
             self.counts.writes.fetch_add(1, Ordering::SeqCst);
             caller.principal().to_owned()
         }
 
         /// 0 to `to`, not counting `to`.
+        #[public]
         pub fn count(&self, to: u64) -> impl Stream<Item = u64> {
             futures::stream::iter(0..to)
         }
 
         /// Readings for as long as they are read; its end is counted.
+        #[public]
         pub fn tick(&self) -> impl Stream<Item = u64> {
             let watched = Dropped(self.counts.dropped.clone());
             futures::stream::iter(0..).map(move |n| {
@@ -171,7 +179,7 @@ pub async fn who(conn: &Connection) -> (String, String, bool) {
     serde_json::from_str(conn.call("echo.who", ()).await.unwrap().get()).unwrap()
 }
 
-#[plexus::activation(injections(Peer<Studio>))]
+#[plexus::activation]
 pub mod kiln {
     use super::studio::Studio;
     use plexus::{Caller, Peer};
@@ -187,7 +195,7 @@ pub mod kiln {
     }
 }
 
-#[plexus::activation(injections(Peer<Kiln>))]
+#[plexus::activation]
 pub mod studio {
     use super::kiln::Kiln;
     use plexus::{Caller, Peer};

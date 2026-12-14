@@ -120,6 +120,9 @@ impl Drop for Receipt {
 #[derive(Default)]
 pub struct Server {
     monitor: Option<Monitor>,
+    pub(crate) group: HashMap<String, Arc<crate::bindings::Bindings>>,
+    #[cfg(feature = "tokio")]
+    policy_host: Option<Arc<Server>>,
     pub(crate) peers: Option<Arc<crate::bindings::Bindings>>,
     methods: HashMap<String, Method>,
     descendant_gates: HashMap<String, Vec<DescendantGate>>,
@@ -199,6 +202,14 @@ impl Server {
         for (path, guards) in &source.descendant_gates {
             self.descendant_gates.entry(path.clone()).or_default().extend(guards.iter().cloned());
         }
+    }
+
+    // A peer view keeps only its own root's routes, but must enforce the
+    // same outer guards and policy as the public application listener.
+    #[cfg(feature = "tokio")]
+    pub(crate) fn use_host(&mut self, host: &Arc<Server>) {
+        self.policy_host = Some(host.clone());
+        self.descendant_gates.clone_from(&host.descendant_gates);
     }
 
     fn open_routes(self: &Arc<Self>) -> io::Result<Arc<Self>> {
@@ -597,8 +608,8 @@ impl Server {
             method.handler.clone()
         };
         let mut context = CallContext::new(caller, keys);
-        if !reflection && let Some(peers) = &host.peers
-            && let Some((root, rest)) = name.split_once('.')
+        if !reflection && let Some((root, rest)) = name.split_once('.')
+            && let Some(peers) = host.group.get(root).or(host.peers.as_ref())
             && root == peers.root
         {
             peers.check()?;
@@ -694,7 +705,11 @@ impl Server {
                             return Err(io::Error::new(io::ErrorKind::InvalidData, "duplicate open call id"));
                         }
                         let invocation = Invocation { id, open, caller: caller.clone(), held, input };
-                        let ran = run(server.clone(), server.open_routes()?, invocation, out.clone(), credit, calls.clone());
+                        #[cfg(feature = "tokio")]
+                        let policy = server.policy_host.as_ref().unwrap_or(&server);
+                        #[cfg(not(feature = "tokio"))]
+                        let policy = &server;
+                        let ran = run(policy.clone(), server.open_routes()?, invocation, out.clone(), credit, calls.clone());
                         let _ = start.unbounded_send(Abortable::new(ran, registration).map(|_| ()).boxed());
                         stamp!((id, 0), Started);
                     }

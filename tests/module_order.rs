@@ -27,16 +27,18 @@ const ORDER: &[&str] = &[
     "remote",
     "peer",
     "peer_host",
+    "backbone",
     "application",
     "lib",
 ];
 
 fn module(file: &str) -> Result<Option<&str>, String> {
     match file {
-        // Instrumentation crosses layers. The test service is another crate.
-        "trace.rs" | "trace/tls.rs" | "bin/test-kiln/main.rs" | "bin/test-kiln/activation.rs" => Ok(None),
+        // Instrumentation crosses layers. The test services are other crates.
+        "trace.rs" | "trace/tls.rs" | "bin/test-kiln/main.rs" | "bin/test-kiln/activation.rs"
+        | "bin/test-held/main.rs" | "bin/test-held/activation.rs" => Ok(None),
         // The native and component implementations share store's layer.
-        "store/native.rs" | "store/packed.rs" | "store/wasm.rs" => Ok(Some("store")),
+        "store/native.rs" | "store/packed.rs" | "store/wasm.rs" | "store/declared.rs" | "store/migration.rs" => Ok(Some("store")),
         _ => file
             .strip_suffix(".rs")
             .filter(|name| ORDER.contains(name))

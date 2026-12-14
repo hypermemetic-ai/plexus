@@ -25,7 +25,7 @@ mod kiln {
     }
 }
 
-#[plexus::activation(injections(Peer<Kiln>))]
+#[plexus::activation]
 mod studio {
     use super::kiln::Kiln;
     use plexus::{Caller, Peer};
@@ -219,4 +219,114 @@ async fn readiness_follows_the_link() {
     })
     .await
     .expect("readiness followed the link");
+}
+
+#[tokio::test]
+async fn a_provider_can_serve_a_group_without_a_reverse_dependency() {
+    use kiln::Kiln;
+    use studio::Studio;
+    let (s, studio_side, _) = memory(0);
+    let (k, kiln_side, _) = memory(0);
+    join(&s, &k);
+    let provider = plexus::main([Kiln])
+        .offer::<Studio>("kiln", kiln_side)
+        .with_listener(|_| std::future::pending());
+    let consumer = plexus::main([Studio])
+        .peer::<Kiln>("studio", studio_side)
+        .with_listener(|host| async move {
+            while !host.peer_connected::<Kiln>("studio") {
+                tokio::task::yield_now().await;
+            }
+            let (a, b) = plexus::pair();
+            tokio::spawn(host.serve(b));
+            let (client, driver) = Connection::new(a, None);
+            tokio::spawn(driver);
+            let reply = client
+                .call("studio.fire", serde_json::json!({"degrees":300}))
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_str::<(u32, String)>(reply.get()).unwrap(),
+                (300, STUDIO.into())
+            );
+            Ok(())
+        });
+    tokio::select! {
+        r=provider.run_async()=>panic!("provider stopped {r:?}"),
+        r=consumer.run_async()=>r.unwrap(),
+        _=tokio::time::sleep(Duration::from_secs(5))=>panic!("link failed"),
+    }
+}
+
+#[tokio::test]
+async fn an_offer_never_publishes_sibling_roots() {
+    use kiln::Kiln;
+    use plexus::PeerInterface;
+    use studio::Studio;
+    let (send, transport, _) = memory(0);
+    let (a, b) = plexus::pair();
+    send.unbounded_send(Link {
+        channel: b,
+        principal: STUDIO.into(),
+        side: Side::Accept,
+    })
+    .unwrap();
+    let app = plexus::main(plexus::activations![
+        Kiln,
+        plexus::namespace("private", Kiln)
+    ])
+    .offer::<Studio>("kiln", transport)
+    .with_listener(|_| std::future::pending());
+    let probe = async {
+        let mut client = plexus::Server::new();
+        plexus::serve(Studio, &mut client);
+        let (peer, driver) = plexus::peer::connect(
+            a,
+            Side::Dial,
+            Caller::new(KILN),
+            Arc::new(client),
+            Kiln::HASH,
+        )
+        .await
+        .unwrap();
+        tokio::spawn(driver);
+        let args = serde_json::json!({"degrees":100});
+        assert!(peer.call("kiln.fire", &args).await.is_ok());
+        assert_eq!(
+            peer.call("private.fire", args).await.unwrap_err().code(),
+            Some("not-found")
+        );
+        assert!(
+            !peer
+                .call("_tree", ())
+                .await
+                .unwrap()
+                .get()
+                .contains("private")
+        );
+    };
+    tokio::select! {
+        r=app.run_async()=>panic!("provider stopped {r:?}"),
+        ()=probe=>{},
+        _=tokio::time::sleep(Duration::from_secs(5))=>panic!("link failed"),
+    }
+}
+
+#[tokio::test]
+async fn transport_configuration_fails_before_listening() {
+    let (_, side, _) = memory(0);
+    let (_, another, _) = memory(0);
+    let app = plexus::main([studio::Studio])
+        .peer::<kiln::Kiln>("studio", side)
+        .peer::<kiln::Kiln>("studio", another);
+    assert_eq!(
+        app.run_async().await.unwrap_err().kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    let (_, side, _) = memory(0);
+    let app = plexus::main([kiln::Kiln]).peer::<studio::Studio>("kiln", side);
+    assert_eq!(
+        app.run_async().await.unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
 }

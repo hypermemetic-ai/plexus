@@ -81,9 +81,9 @@ impl PeerKeys {
 
 type Live = Arc<Mutex<Option<Connection>>>;
 #[derive(Clone)]
-struct Target {
-    hash: &'static str,
-    live: Live,
+pub(crate) struct Target {
+    pub(crate) hash: &'static str,
+    pub(crate) live: Live,
 }
 enum Endpoint {
     /// A TLS listener's slot, chosen by the pin a caller proved.
@@ -278,33 +278,7 @@ impl PeerHost {
         }
         for (transport, target) in links {
             let (server, changed) = (server.clone(), changed.clone());
-            tasks.spawn(async move {
-                let mut retry = Duration::from_millis(150);
-                loop {
-                    // The transport decides how long the far end may be away;
-                    // the peer offers that follow have HANDSHAKE.
-                    let bound = match transport.link().await {
-                        Ok(Link {
-                            channel,
-                            principal,
-                            side,
-                        }) => timeout(
-                            HANDSHAKE,
-                            bind(channel, principal, side, server.clone(), &target, &changed),
-                        )
-                        .await
-                        .ok(),
-                        Err(_) => None,
-                    };
-                    if let Some(Ok((lease, driver))) = bound {
-                        retry = Duration::from_millis(150);
-                        let _ = driver.await;
-                        drop(lease);
-                    }
-                    sleep(retry).await;
-                    retry = (retry * 2).min(Duration::from_secs(5));
-                }
-            });
+            tasks.spawn(supervise(transport, target, server, changed));
         }
         Ok(RunningPeers {
             server,
@@ -537,5 +511,38 @@ impl RunningPeers {
         while !self.is_ready() {
             changes.changed().await.expect("host owns sender");
         }
+    }
+}
+
+pub(crate) async fn supervise(
+    transport: Box<dyn Transport>,
+    target: Target,
+    server: Arc<Server>,
+    changed: watch::Sender<()>,
+) {
+    let mut retry = Duration::from_millis(150);
+    loop {
+        // The transport decides how long the far end may be away;
+        // the peer offers that follow have HANDSHAKE.
+        let bound = match transport.link().await {
+            Ok(Link {
+                channel,
+                principal,
+                side,
+            }) => timeout(
+                HANDSHAKE,
+                bind(channel, principal, side, server.clone(), &target, &changed),
+            )
+            .await
+            .ok(),
+            Err(_) => None,
+        };
+        if let Some(Ok((lease, driver))) = bound {
+            retry = Duration::from_millis(150);
+            let _ = driver.await;
+            drop(lease);
+        }
+        sleep(retry).await;
+        retry = (retry * 2).min(Duration::from_secs(5));
     }
 }

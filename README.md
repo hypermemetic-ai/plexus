@@ -65,8 +65,50 @@ The wire reserves `_hash` and `_ir` for interface discovery at each activation. 
 
 ## Typed peer dependencies
 
-Use the matching `test/activation-peer-bindings` branches of `plexus` and
-`plexus-macros` in sibling checkouts. Run the demo from the Plexus checkout:
+A method declares its dependency once, as `kiln: Peer<Kiln>`. The caller
+sends only the wire arguments. The application owns the connection.
+See [grouped-peers](examples/grouped-peers.rs) for the complete local example.
+
+```rust
+plexus::main(plexus::activations![Studio, Kiln]).run()
+```
+
+Before opening listeners, Plexus reads each root's `Serve::PEER_INJECTIONS`.
+Inspect this plan with `app.activations().peer_requirements()`. Local providers
+must match the canonical name and interface hash. Missing or incompatible
+providers stop startup. Local calls run as `activation:studio` under the
+application's configured grants, guards and monitor. Replacing the kiln with
+a compatible implementation affects the next request. Withdrawing it or
+changing its interface makes calls fail until a compatible kiln returns.
+Changing the set of peer declarations requires rebuilding the application.
+
+To run the same two activations on different machines, configure the two
+applications with an enrolled MLS member and its machine. Each application
+knows its own end of this link. The kiln can serve a studio without declaring a reverse dependency.
+
+```rust
+// On the machine, use the enrolled member's principal.
+plexus::main([Kiln])
+    .offer::<Studio>("kiln", machine.peer(&studio_principal))
+    .run()?;
+
+// On the member, use the joined group.
+plexus::main([Studio])
+    .peer::<Kiln>("studio", member)
+    .run()?;
+```
+
+If both services declare peers for callbacks, use `.peer` on both ends as in
+[the MLS relay test](mls/tests/relay.rs). An explicit transport takes precedence over local matching. Each endpoint
+exposes only its paired root. The transport establishes identity, then
+Plexus checks both interfaces and supervises reconnection. While offline,
+calls needing the peer fail without replay. Use
+`server.peer_connected::<Kiln>("studio")` to inspect the link. No connection
+is selected by the caller's JSON.
+
+### Standalone hosts with explicit TLS listeners
+
+Run the two-process demo from the Plexus checkout:
 
 ```sh
 cargo run --locked --features tls --example activation-peers
@@ -78,7 +120,7 @@ dials Studio, the two verify pins and interface hashes, and Studio accepts
 `studio.fire`. Kiln reports the Studio principal that called it.
 
 ```rust
-#[plexus::activation(injections(Peer<Kiln>))]
+#[plexus::activation]
 mod studio {
     use super::kiln::Kiln;
     use plexus::Peer;

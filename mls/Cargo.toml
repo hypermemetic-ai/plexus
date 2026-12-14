@@ -13,9 +13,8 @@ name = "plexus_mls"
 plexus-rpc = { path = "..", features = ["tls"] }
 # The relay's typed clients alone: no store, no SQLite of the relay's.
 plexus-relay = { path = "../../simple-relay", default-features = false }
-# Until LTRANSPORT-14 these two are paths into LTRANSPORT-9's worktree.
-plexus-mls-endpoint = { path = "../../../plexus-transport-LTRANSPORT-9/crates/plexus-transport-mls/endpoint" }
-plexus-transport-mls = { path = "../../../plexus-transport-LTRANSPORT-9/crates/plexus-transport-mls" }
+plexus-mls-endpoint = { path = "../../plexus-transport/crates/plexus-transport-mls/endpoint" }
+plexus-transport-mls = { path = "../../plexus-transport/crates/plexus-transport-mls" }
 base64 = "0.22"
 futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 getrandom = "0.3"

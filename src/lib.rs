@@ -49,6 +49,8 @@ macro_rules! stamp {
 #[cfg(feature = "tokio")]
 mod application;
 #[cfg(feature = "tokio")]
+mod backbone;
+#[cfg(feature = "tokio")]
 pub use application::{Application, MainInput, main, main_with};
 #[cfg(not(target_arch = "wasm32"))]
 mod registry;
