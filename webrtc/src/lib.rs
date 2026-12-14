@@ -25,6 +25,8 @@ use webrtc::{
 };
 
 mod frames;
+#[cfg(unix)]
+pub mod desktop;
 
 const CONNECT: Duration = Duration::from_secs(15);
 const LABEL: &str = "plexus/1";

@@ -56,3 +56,60 @@ Run `cargo test --locked` here for native peers. The separate simple-relay fixtu
 For remote display, create a dedicated raw listener with the label `desktop-input/1`. The caller passes `onVideo(track)` to `openDataChannel` and the browser offers one receive-only VP8 track. Where supported, the optional `videoBufferMs` sets the receiver jitter buffer target in milliseconds (default zero). The accepting application calls `offers.submit_video(caller, sdp)` only after applying its local grant. Serve the returned answer stream until the grant ends. After `listener.link()` resolves, write complete VP8 frames with `video.write(bytes, captured).await`. Supply monotonic capture times so the 90 kHz RTP clock reflects the actual gaps between frames. The track and ordered channel share the authenticated offer, certificate and cancellation lifetime.
 
 `await live.stats()` reports the selected route and ICE round-trip time when available. Video counters include received bytes, decoded and dropped frames, lost packets, jitter and average decode time. The returned summary omits candidate addresses and identifiers. Applications decide when to poll and where to show it.
+
+## Plug a desktop provider into a Unix node
+
+The node authorizes a caller, selects one local provider and holds its lease.
+Use one peer per session. A provider can translate an upstream protocol like
+RDP, read an approved monitor or implement RFB. None of these decisions need
+to cross the signaling link. The desktop module works without Menger or MLS.
+
+After the authenticated offer above, forward the answers concurrently with
+the following service. Here `socket` is a connected private UnixStream from
+the selected provider, `video` is the track returned by `submit_video`, and
+`revoked` is the application's cancellation future.
+
+```rust,no_run
+# async fn session(listener: plexus_transport_webrtc::Listener,
+#     video: plexus_transport_webrtc::Video, socket: tokio::net::UnixStream,
+#     may_control: bool, revoked: impl Future<Output = ()>) -> anyhow::Result<()> {
+use plexus::Transport;
+use plexus_transport_webrtc::desktop::{Access, serve};
+
+let access = if may_control { Access::Control } else { Access::View };
+tokio::select! {
+    _ = revoked => (),
+    result = async {
+        let link = listener.link().await?;
+        serve(link.channel, socket, access, Some(video)).await
+    } => result?,
+}
+# Ok(())
+# }
+```
+
+Drop the signaling stream and stop any child provider on every exit, including
+while waiting for a connection. Never pass untrusted provider paths, hostnames
+or arguments through signaling. The relay connector's desktop activation is
+a complete example with a single session slot, revocation and expiry.
+
+### Private socket format
+
+All integers use network byte order. Each socket serves one session.
+
+* Send the 12 bytes `VP8 001.000\n` followed by complete VP8 frames, each
+  prefixed by a 32-bit byte length from 1 to 16 MiB. Start with a keyframe.
+  The encoded geometry determines the displayed picture. Preserve aspect ratio.
+* Alternatively send `RFB 003.008\n` and serve a shared, clipboard-disabled RFB
+  session with None security **only** on a protected local socket. For a native
+  offer Plexus encodes that picture using FFmpeg. For a legacy RFB channel pass
+  `None` for video. An encoded-only provider must reject legacy offers.
+* Control input uses RFB key events (4, down byte, two zero bytes, u32 keysym)
+  and pointer events (5, button mask, u16 x, u16 y in picture pixels).
+  For an encoded control provider, Plexus advertises `pointer/1` to the browser
+  and also accepts 0x85 in place of 5. Its coordinates cover the entire source
+  with 65536 units per axis. Map pixel centers with
+  `floor((value + 0.5) * logical_extent / 65536)`.
+* In control mode omit the cursor from video so the viewer can draw it locally.
+  In view mode embed the cursor and reject input at the provider as well as the
+  Plexus boundary. Closing either side ends the session.
