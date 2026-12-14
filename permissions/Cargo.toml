@@ -6,12 +6,17 @@ publish = false
 description = "Native Plexus permission requests and resource grants"
 
 [dependencies]
+ed25519-dalek = "2"
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
 plexus-rpc = { path = "..", features = ["store"] }
 futures = { version = "0.3", default-features = false, features = ["std"] }
 serde_json = "1"
-tokio = { version = "1", features = ["sync"] }
+tokio = { version = "1", features = ["sync", "time"] }
 
 [dev-dependencies]
+tempfile = "3"
 # The test application is the one place that names a sessions store beside
 # the lease: the library takes a session's end as a future and names none.
 plexus-sessions = { path = "../../plexus-sessions" }

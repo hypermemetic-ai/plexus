@@ -13,6 +13,8 @@ pub type Entry = Grant<String, String, Value>;
 type Key = (String, String, String);
 type Validate = dyn Fn(&str, &Value) -> Result<(), String> + Send + Sync;
 
+pub mod authority;
+
 #[derive(Clone)]
 pub struct Book(Arc<Policy>);
 struct Policy {
@@ -20,12 +22,23 @@ struct Policy {
     baseline: HashSet<Key>,
     validate: Box<Validate>,
     db: Mutex<Store>,
+    authority: authority::Active,
+    ceiling: Box<authority::Ceiling>,
     // Always take db before leases. Removing a sender permanently ends every
     // live lease on that exact grant, even if the grant is immediately restored.
     leases: Mutex<HashMap<Key, tokio::sync::watch::Sender<()>>>,
 }
 
 const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS boundaries (
+ scope TEXT PRIMARY KEY, revision INTEGER NOT NULL, rules TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS delegations (
+ id TEXT PRIMARY KEY, spent INTEGER NOT NULL DEFAULT 0, revoked INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS opening_receipts (id TEXT PRIMARY KEY, expires INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS opening_expiry ON opening_receipts(expires);
+CREATE TABLE IF NOT EXISTS authority_clock (
+ singleton INTEGER PRIMARY KEY CHECK(singleton=1), high INTEGER NOT NULL);
+
 CREATE TABLE IF NOT EXISTS requests (
  id INTEGER PRIMARY KEY AUTOINCREMENT, principal TEXT NOT NULL, method TEXT NOT NULL, target TEXT NOT NULL,
  status TEXT NOT NULL CHECK (status IN ('pending','approved','denied')), reviewer TEXT);
@@ -58,6 +71,8 @@ impl Book {
             baseline,
             validate: Box::new(validate),
             leases: Mutex::new(HashMap::new()),
+            authority: Default::default(),
+            ceiling: Box::new(|_, _| false),
             db: Mutex::new(Store::open("permissions", SCHEMA)),
         })))
     }

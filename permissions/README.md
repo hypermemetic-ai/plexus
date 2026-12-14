@@ -35,3 +35,60 @@ and grant overrides in `permissions.db` under `--data DIR` or `PLEXUS_DATA`.
 Without a data directory the store is in memory. A durable revoke overrides
 a startup file grant across restarts. Regranting permits a new connection.
 Previously revoked leases stay closed.
+
+## Delegated group resources
+
+A service opts into grouped authorization with `Book::with_ceiling` before
+sharing the book. The host's pure predicate validates each proposed and
+persisted boundary against its maximum policy. Existing `allows`, `lease` and
+permission request RPCs keep their single-principal semantics. Their grants
+do not grant group access. Never fall back to a direct check after a group
+denial.
+
+Install a `Boundary` with `replace_boundary(scope, expected_revision, rules)`.
+The initial revision is zero. Trusted host code owns this write. A group
+reviewer must be checked separately and cannot edit the host maximum. A
+scope binds one group, stable host identity, method and application-validated
+JSON target. The binding must come from the resource actually being opened.
+Keep one live book per store. Use a dedicated durable data directory. In-memory
+operation loses counters on exit.
+
+At the activation, construct an `AuthorityContext` from the verified caller
+and the live session lease. Include every other authenticated actor, including
+the app and any agent, before checking. Authenticate their association
+outside the book. For a browser without a distinct app identity, withhold
+rights that depend on that distinction. The transport peer also counts on a
+forwarded call. No client-supplied list is authoritative.
+
+```rust
+let mut context = AuthorityContext::new(caller, session_lease);
+context.include(verified_browser);
+context.include(verified_app);
+let lease = book.authorize_signed(&context, &scope, &chains, &opening, &payload)?;
+let incoming = lease.hold(input);
+let outgoing = lease.hold(output);
+```
+
+Use `authorize` only on a trusted local call path with its own request
+authentication and replay protection. For relayed calls use `authorize_signed`.
+Have the initiating key sign an `Opening` with a fresh nonce, current scope
+revision, Unix-second issuance and exclusive expiry at most 300 seconds later.
+The opening authenticates the specific payload, actor set and ordered paths.
+Receipts and all ancestor charges commit together before an operation starts.
+A failed resource start after admission still consumes that opening. Receipt
+expiry limits admission. The session and the earliest delegation expiry
+limit ongoing use. Use a Tokio runtime with time enabled and a trusted clock.
+
+Supply a root-to-leaf chain of Ed25519 certificates for each indirect actor.
+A child's parent is the preceding certificate ID. Its uses and expiry cannot
+increase. Every intermediate issuer needs delegation authority. Paths are
+limited to 16 links, with no repeated principal. The first issuer needs a
+direct grant, and every participant needs independent host approval.
+Certificate IDs hash the canonical signed terms. Reissuing identical terms
+does not refresh the budget. Use `revoke_certificate` for one subtree or
+replace the scope boundary to rotate its revision. Lease subscriptions are
+taken under the same lock as the decision. Changes close both directions
+when held by the lease. Unrelated scopes remain live.
+
+See [the native decision matrix](examples/authority_matrix.rs),
+[authority tests](tests/authority.rs) and [Lean suite](formal/README.md).
