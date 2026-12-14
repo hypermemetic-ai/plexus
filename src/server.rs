@@ -101,10 +101,25 @@ pub(crate) trait LiveRoutes: Send + Sync {
     fn routes(&self) -> io::Result<Arc<Server>>;
 }
 
+type Done = Box<dyn FnOnce(&'static str) + Send>;
+type Monitor = Arc<dyn Fn(Option<&Caller>, &str, Option<&Raw>) -> Result<Option<Done>, Failure> + Send + Sync>;
+struct Receipt(Option<Done>);
+
+impl Receipt {
+    fn finish(&mut self, outcome: &'static str) {
+        if let Some(done) = self.0.take() { done(outcome); }
+    }
+}
+
+impl Drop for Receipt {
+    fn drop(&mut self) { self.finish("cancelled"); }
+}
+
 /// Methods by name, served on as many channels as are handed to
 /// [`serve`](Server::serve).
 #[derive(Default)]
 pub struct Server {
+    monitor: Option<Monitor>,
     pub(crate) peers: Option<Arc<crate::bindings::Bindings>>,
     methods: HashMap<String, Method>,
     descendant_gates: HashMap<String, Vec<DescendantGate>>,
@@ -117,6 +132,12 @@ pub struct Server {
 }
 
 impl Server {
+    /// Run at the host before route lookup. A refusal prevents dispatch.
+    /// The optional callback observes completion, failure or cancellation.
+    pub fn monitor_calls(&mut self, monitor: impl Fn(Option<&Caller>, &str, Option<&Raw>) -> Result<Option<Done>, Failure> + Send + Sync + 'static) {
+        self.monitor = Some(Arc::new(monitor));
+    }
+
     pub fn new() -> Server {
         Server::default()
     }
@@ -135,6 +156,7 @@ impl Server {
     /// child's are: by the name of what set it.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn set_apart(&self) -> Option<&'static str> {
+        if self.monitor.is_some() { return Some("monitor_calls"); }
         if let Some(setting) = self.grants.configured() {
             return Some(setting);
         }
@@ -796,6 +818,7 @@ async fn run(
     let sent = crate::trace::Sent::new();
     #[cfg(feature = "trace")]
     let send = |kind: Kind, body: &[u8]| sent.send(&send, kind, body);
+    let mut receipt = Receipt(None);
     let dispatch = async {
         let (open, caller, ending) = server.grants.resolve(open, caller, held, |name, trusted, metadata| {
             match routes.methods.get(name) {
@@ -805,6 +828,9 @@ async fn run(
                 _ => Err(failure("forbidden", "this peer may not forward the caller on this method")),
             }
         })?;
+        if let Some(monitor) = &server.monitor {
+            receipt.0 = monitor(caller.as_ref(), &open.method, open.params.as_ref())?;
+        }
         let answer = async {
             let given = open.params;
             let params = given.clone().unwrap_or_else(|| raw(&serde_json::Map::new()).expect("{} is JSON"));
@@ -881,6 +907,7 @@ async fn run(
     } else {
         dispatch.await
     };
+    receipt.finish(if ended.is_ok() { "ok" } else { "error" });
     lock(&calls).remove(&id);
     match ended {
         Ok(()) => send(Kind::End, b""),
