@@ -58,6 +58,10 @@ fn scope_expiry_collisions_and_detach() {
             .is_err()
     );
     let host = reg.add(&agent, &proof).unwrap();
+    assert_eq!(
+        reg.generation("team", &host.key).unwrap().as_deref(),
+        Some(proof.grant.as_str())
+    );
     assert!(reg.add(&agent, &sign(2, "studio", now + 30)).is_err());
     assert_eq!(reg.status(&agent, "team").unwrap()[0].remaining, 1);
     live.store(false, Ordering::SeqCst);
@@ -65,6 +69,7 @@ fn scope_expiry_collisions_and_detach() {
     live.store(true, Ordering::SeqCst);
     assert!(reg.detach(&agent, "team", &host.key).is_err());
     reg.detach(&owner, "team", &host.key).unwrap();
+    assert!(reg.generation("team", &host.key).unwrap().is_none());
     assert!(reg.add(&agent, &proof).is_err());
     assert!(reg.hosts("team").unwrap().is_empty());
 }

@@ -327,6 +327,15 @@ impl Registry {
             },
         )?)
     }
+    /// A capability is retired on detach. Bind host grants to this value so
+    /// that registering the same public key again cannot revive old rights.
+    pub fn generation(&self, group: &str, host: &str) -> Result<Option<String>> {
+        Ok(self.db()?.query_one(
+            "SELECT grant_id FROM registered WHERE gid=? AND host=?",
+            &[group.into(), host.into()],
+            |r| r.get(0),
+        )?)
+    }
     pub fn detach(&self, caller: &Caller, group: &str, host: &str) -> Result<()> {
         self.manager(caller, group)?;
         let args = [group.into(), host.into()];
