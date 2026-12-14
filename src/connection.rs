@@ -395,7 +395,7 @@ impl Connection {
 
     pub(crate) fn pass_from(&self, method: &str, params: Option<Raw>, input: Option<Source>) -> Passed {
         match self.open(method, params, false, input) {
-            Ok(call) => Passed { open: Ok(call), ending: None },
+            Ok(call) => Passed { open: Ok(call), ending: None, observers: Vec::new() },
             Err(_) => Passed::failed(self.shared.gone()),
         }
     }
@@ -762,8 +762,31 @@ impl Stream for Items {
     }
 }
 
+type Finish = Box<dyn FnOnce(&'static str, u64, u64) + Send>;
+
+struct Observation {
+    finish: Option<Finish>,
+    items: u64,
+    bytes: u64,
+}
+
+impl Observation {
+    fn end(&mut self, outcome: &'static str) {
+        if let Some(finish) = self.finish.take() {
+            finish(outcome, self.items, self.bytes);
+        }
+    }
+}
+
+impl Drop for Observation {
+    fn drop(&mut self) {
+        self.end("cancelled");
+    }
+}
+
 /// A call passed on ([`Connection::pass`]): its items, then its end.
 pub struct Passed {
+    observers: Vec<Observation>,
     open: Result<Open, Option<Result<Raw, Failure>>>,
     ending: Option<BoxFuture<'static, Failure>>,
 }
@@ -771,12 +794,19 @@ pub struct Passed {
 impl Passed {
     /// A call that fails at once, with `failure`.
     pub fn failed(failure: Failure) -> Passed {
-        Passed { open: Err(Some(Err(failure))), ending: None }
+        Passed { open: Err(Some(Err(failure))), ending: None, observers: Vec::new() }
     }
 
     /// A locally projected answer, e.g. a caller-specific interface.
     pub fn one(value: Raw) -> Passed {
-        Passed { open: Err(Some(Ok(value))), ending: None }
+        Passed { open: Err(Some(Ok(value))), ending: None, observers: Vec::new() }
+    }
+
+    /// Observe one terminal outcome, item count and encoded response bytes.
+    /// Dropping an unfinished stream reports cancellation. No payload is retained.
+    pub fn observe(mut self, finish: impl FnOnce(&'static str, u64, u64) + Send + 'static) -> Self {
+        self.observers.push(Observation { finish: Some(Box::new(finish)), items: 0, bytes: 0 });
+        self
     }
 
     /// End the upstream call even while no items are being delivered.
@@ -805,6 +835,25 @@ impl Stream for Passed {
     type Item = Result<Raw, Failure>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let next = self.as_mut().poll_answer(cx);
+        if let Poll::Ready(answer) = &next {
+            for observer in &mut self.observers {
+                match answer {
+                    Some(Ok(raw)) => {
+                        observer.items += 1;
+                        observer.bytes += raw.get().len() as u64;
+                    }
+                    Some(Err(_)) => observer.end("error"),
+                    None => observer.end("ok"),
+                }
+            }
+        }
+        next
+    }
+}
+
+impl Passed {
+    fn poll_answer(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Raw, Failure>>> {
         if matches!(&self.open, Err(None)) || self.open.as_ref().is_ok_and(|call| call.done) {
             return Poll::Ready(None);
         }
