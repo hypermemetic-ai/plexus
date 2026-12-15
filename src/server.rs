@@ -121,6 +121,7 @@ impl Drop for Receipt {
 pub struct Server {
     pub(crate) inbound: Option<crate::peer_access::Inbound>,
     monitor: Option<Monitor>,
+    admissions: Vec<crate::peer_access::Policy>,
     pub(crate) group: HashMap<String, Arc<crate::bindings::Bindings>>,
     #[cfg(feature = "tokio")]
     policy_host: Option<Arc<Server>>,
@@ -136,6 +137,17 @@ pub struct Server {
 }
 
 impl Server {
+    /// Intersect host policy with existing application and peer checks.
+    /// Each policy sees the true ingress and the exact requested operation.
+    /// Its lease also holds the stream and operations reached through it.
+    pub fn authorize_calls(
+        &mut self,
+        policy: impl Fn(&crate::PeerCall<'_>) -> Result<crate::PeerLease, Failure>
+            + Send + Sync + 'static,
+    ) {
+        self.admissions.push(Arc::new(policy));
+    }
+
     /// Run at the host before route lookup. A refusal prevents dispatch.
     /// The optional callback observes completion, failure or cancellation.
     pub fn monitor_calls(&mut self, monitor: impl Fn(Option<&Caller>, &str, Option<&Raw>) -> Result<Option<Done>, Failure> + Send + Sync + 'static) {
@@ -160,6 +172,7 @@ impl Server {
     /// child's are: by the name of what set it.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn set_apart(&self) -> Option<&'static str> {
+        if !self.admissions.is_empty() { return Some("authorize_calls"); }
         if self.monitor.is_some() { return Some("monitor_calls"); }
         if let Some(setting) = self.grants.configured() {
             return Some(setting);
@@ -654,7 +667,8 @@ impl Server {
 
     fn serve_bound(self: &Arc<Self>, channel: Channel, caller: Option<Caller>, held: bool) -> impl Future<Output = io::Result<()>> + Send + 'static {
         let server = self.clone();
-        let Channel { send, mut receive, binary_input } = channel;
+        let Channel { send, mut receive, binary_input, route } = channel;
+        let entry_route = route.bound(caller.as_ref().map(Caller::peer), false);
         // Keep an output-only leaf's hello byte-for-byte stable. A mount
         // learns its child's method capability when that call grants credit.
         #[cfg(not(target_arch = "wasm32"))]
@@ -705,7 +719,7 @@ impl Server {
                         if lock(&calls).insert(id, Running { credit: credit.clone(), abort, input: ingress }).is_some() {
                             return Err(io::Error::new(io::ErrorKind::InvalidData, "duplicate open call id"));
                         }
-                        let invocation = Invocation { id, open, caller: caller.clone(), held, input };
+                        let invocation = Invocation { id, ingress: entry_route.clone(), open, caller: caller.clone(), held, input };
                         let ran = run(server.clone(), server.open_routes()?, invocation, out.clone(), credit, calls.clone());
                         let _ = start.unbounded_send(Abortable::new(ran, registration).map(|_| ()).boxed());
                         stamp!((id, 0), Started);
@@ -801,6 +815,7 @@ async fn run_all(mut started: mpsc::UnboundedReceiver<BoxFuture<'static, ()>>) {
 }
 
 struct Invocation {
+    ingress: crate::Route,
     id: u32,
     open: Open,
     caller: Option<Caller>,
@@ -817,7 +832,7 @@ async fn run(
     credit: Arc<Credit>,
     calls: Arc<Mutex<HashMap<u32, Running>>>,
 ) {
-    let Invocation { id, open, caller, held, input } = invocation;
+    let Invocation { id, ingress, open, caller, held, input } = invocation;
     stamp!(enter (id, 0), Running);
     let call = CallId(id);
     let input_state = input.as_ref().map(|input| input.state());
@@ -847,9 +862,28 @@ async fn run(
                 _ => Err(failure("forbidden", "this peer may not forward the caller on this method")),
             }
         })?;
-        let inherited = channel.inbound.as_ref().map(|gate|
-            gate.take(id, caller.as_ref(), &open.method, open.params.as_ref(), open.input)
+        let mut inherited = channel.inbound.as_ref().map(|gate|
+            gate.take(id, &ingress, caller.as_ref(), &open.method, open.params.as_ref(), open.input)
         ).transpose()?;
+        if !server.admissions.is_empty() {
+            let chain = inherited.get_or_insert_with(|| crate::peer_access::Chain {
+                ingress: ingress.clone(), origin: caller.clone(), services: Vec::new(),
+                lease: crate::PeerLease::until(future::pending()),
+            });
+            let destination = format!(
+                "activation:{}",
+                open.method.split('.').next().unwrap_or_default()
+            );
+            let call = crate::PeerCall {
+                ingress: &chain.ingress, egress: None, origin: chain.origin.as_ref(),
+                services: &chain.services, destination: &destination,
+                method: &open.method, params: open.params.as_ref(), input: open.input,
+            };
+            for policy in &server.admissions {
+                chain.lease = chain.lease.clone().and(policy(&call)?);
+                if !chain.lease.live() { return Err(crate::peer_access::denied()); }
+            }
+        }
         if let Some(monitor) = &server.monitor {
             receipt.0 = monitor(caller.as_ref(), &open.method, open.params.as_ref())?;
         }
@@ -873,7 +907,7 @@ async fn run(
                 context.chain = Some(match inherited {
                     Some(mut chain) => { chain.lease = chain.lease.and(lifetime); chain }
                     None => crate::peer_access::Chain {
-                        origin: context.caller().cloned(), services: Vec::new(), lease: lifetime,
+                        ingress, origin: context.caller().cloned(), services: Vec::new(), lease: lifetime,
                     },
                 });
                 Some(held)

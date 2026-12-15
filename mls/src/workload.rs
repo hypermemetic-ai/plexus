@@ -125,7 +125,20 @@ impl Resource<'_> {
         let payload = intent(self.direction, package);
         let lease = self
             .book
-            .authorize_signed(ctx, self.scope, proofs, opening, &payload)
+            .authorize_workload(
+                ctx,
+                self.scope,
+                proofs,
+                opening,
+                &payload,
+                &plexus::Route::PrivateMls {
+                    peer: principal(&client).into(),
+                    host: self.scope.host.as_str().into(),
+                    group: self.scope.group.as_str().into(),
+                    workload: self.scope.method.as_str().into(),
+                    session: opening.nonce.as_str().into(),
+                },
+            )
             .map_err(|_| denied())?;
         let id = destination(self.scope, self.direction, package)?;
         let welcome = endpoint

@@ -374,14 +374,39 @@ impl Registry {
         )?)
     }
     pub fn detach(&self, caller: &Caller, group: &str, host: &str) -> Result<()> {
+        let expected = self.generation(group, host)?.ok_or_else(invalid)?;
+        self.detach_generation(caller, group, host, &expected)
+    }
+
+    /// Remove only the registration an administrator actually reviewed.
+    pub fn detach_generation(
+        &self,
+        caller: &Caller,
+        group: &str,
+        host: &str,
+        expected: &str,
+    ) -> Result<()> {
         self.manager(caller, group)?;
-        if self.generation(group,host)?.is_some_and(|g|g.starts_with("paired:")){return Err(invalid())}
-        let args = [group.into(), host.into()];
-        self.db()?.transaction(|tx|{
-            tx.execute("UPDATE sponsors SET canceled=1 WHERE grant_id IN (SELECT grant_id FROM registered WHERE gid=? AND host=?)",&args)?;
-            tx.execute("DELETE FROM registered WHERE gid=? AND host=?",&args)?;
-            Ok(())
+        if expected.is_empty() || expected.starts_with("paired:") {
+            return Err(invalid());
+        }
+        let args = [group.into(), host.into(), expected.into()];
+        let removed = self.db()?.transaction(|tx| {
+            let n = tx.execute(
+                "DELETE FROM registered WHERE gid=? AND host=? AND grant_id=?",
+                &args,
+            )?;
+            if n == 1 {
+                tx.execute(
+                    "UPDATE sponsors SET canceled=1 WHERE grant_id=?",
+                    &[expected.into()],
+                )?;
+            }
+            Ok(n)
         })?;
+        if removed != 1 {
+            return Err(invalid());
+        }
         Ok(())
     }
 }
@@ -442,9 +467,10 @@ pub mod registration {
             caller: &Caller,
             group: String,
             host: String,
+            generation: String,
         ) -> std::result::Result<(), Error> {
             self.registry
-                .detach(caller, &group, &host)
+                .detach_generation(caller, &group, &host, &generation)
                 .map_err(|_| Error::Denied)
         }
     }

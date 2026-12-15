@@ -68,7 +68,17 @@ fn scope_expiry_collisions_and_detach() {
     assert!(reg.add(&agent, &sign(2, "lab", now + 30)).is_err());
     live.store(true, Ordering::SeqCst);
     assert!(reg.detach(&agent, "team", &host.key).is_err());
-    reg.detach(&owner, "team", &host.key).unwrap();
+    assert!(
+        reg.detach_generation(&owner, "team", &host.key, "previous")
+            .is_err()
+    );
+    assert_eq!(reg.status(&agent, "team").unwrap()[0].remaining, 1);
+    assert_eq!(
+        reg.generation("team", &host.key).unwrap(),
+        Some(proof.grant.clone())
+    );
+    reg.detach_generation(&owner, "team", &host.key, &proof.grant)
+        .unwrap();
     assert!(reg.generation("team", &host.key).unwrap().is_none());
     assert!(reg.add(&agent, &proof).is_err());
     assert!(reg.hosts("team").unwrap().is_empty());

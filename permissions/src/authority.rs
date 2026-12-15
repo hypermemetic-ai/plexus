@@ -6,18 +6,20 @@ use futures::FutureExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet},
     sync::Mutex,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::watch;
 
 type Result<T> = std::result::Result<T, AccessError>;
 pub(super) type Ceiling = dyn Fn(&Scope, &Boundary) -> bool + Send + Sync;
-pub(super) type Active = Mutex<HashMap<Dependency, watch::Sender<()>>>;
+pub(super) type RouteLimit = dyn Fn(&Scope) -> Option<RoutePolicy> + Send + Sync;
+pub(super) type Active = Mutex<super::Leases<Dependency>>;
 #[derive(Hash, PartialEq, Eq, Clone)]
 pub(super) enum Dependency {
     Scope(String),
+    Actor(String, String),
+    Exact(super::Key),
     Grant(String),
 }
 
@@ -48,6 +50,122 @@ pub struct Boundary {
     pub enabled: bool,
     /// Missing entries deny, including for delegation intermediaries.
     pub members: BTreeMap<String, Rule>,
+}
+
+/// Which entry paths can carry one exact operation. TLS to a relay and
+/// membership of a shared MLS directory are never private workload evidence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Protection {
+    LocalOnly,
+    SecurePeer,
+    PrivateWorkload { host: String, workload: String },
+}
+
+impl Protection {
+    pub fn accepts(&self, route: &plexus::Route, group: &str, remote: &str) -> bool {
+        use plexus::Route;
+        match (self, route) {
+            (Self::LocalOnly, Route::Local) => true,
+            (Self::SecurePeer, Route::MutualTls { peer }) => {
+                identity(remote) && peer.as_ref() == remote
+            }
+            (
+                Self::SecurePeer | Self::PrivateWorkload { .. },
+                Route::PrivateMls {
+                    peer,
+                    host,
+                    group: g,
+                    workload,
+                    session,
+                },
+            ) => {
+                peer.as_ref() == remote
+                    && g.as_ref() == group
+                    && [peer, host, g, workload, session]
+                        .iter()
+                        .all(|v| identity(v))
+                    && match self {
+                        Self::PrivateWorkload {
+                            host: h,
+                            workload: w,
+                        } => h == host.as_ref() && w == workload.as_ref(),
+                        _ => true,
+                    }
+            }
+            _ => false,
+        }
+    }
+
+    fn valid(&self) -> bool {
+        match self {
+            Self::PrivateWorkload { host, workload } => identity(host) && identity(workload),
+            _ => true,
+        }
+    }
+
+    fn narrows(&self, old: &Self) -> bool {
+        self == old
+            || matches!(
+                (self, old),
+                (Self::PrivateWorkload { .. }, Self::SecurePeer)
+            )
+    }
+}
+
+/// Local forwarding keeps the original ingress. An explicit egress is
+/// mandatory on a new network hop and must authenticate that destination.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoutePolicy {
+    pub ingress: Protection,
+    pub egress: Option<Protection>,
+}
+
+impl RoutePolicy {
+    pub fn local() -> Self {
+        Self {
+            ingress: Protection::LocalOnly,
+            egress: None,
+        }
+    }
+
+    pub fn accepts(&self, call: &plexus::PeerCall<'_>, group: &str) -> bool {
+        let Some(origin) = call.origin else {
+            return false;
+        };
+        self.ingress.accepts(call.ingress, group, origin.peer())
+            && match (&self.egress, call.egress) {
+                (None, None) => true,
+                (Some(need), Some(actual)) => {
+                    !matches!(need, Protection::LocalOnly)
+                        && need.accepts(actual, group, call.destination)
+                }
+                _ => false,
+            }
+    }
+
+    fn narrows(&self, old: &Self) -> bool {
+        self.ingress.narrows(&old.ingress)
+            && match (&self.egress, &old.egress) {
+                (None, None) => true,
+                (Some(new), Some(old)) => new.narrows(old),
+                _ => false,
+            }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Stored {
+    boundary: Boundary,
+    route: RoutePolicy,
+}
+
+enum Evidence<'a> {
+    Local,
+    Peer(&'a plexus::PeerCall<'a>),
+    Workload(&'a plexus::Route),
 }
 
 /// The host constructs this tuple from authenticated connection and runtime
@@ -217,6 +335,10 @@ struct Decision {
 }
 
 impl Boundary {
+    /// A direct grant is usable only inside both independent ceilings.
+    pub fn allows_direct(&self, actor: &str) -> bool {
+        identity(actor) && self.enabled && self.rule(actor).is_ok_and(|r| r.direct)
+    }
     fn rule(&self, actor: &str) -> Result<Rule> {
         self.members
             .get(actor)
@@ -238,7 +360,7 @@ impl Boundary {
         }
         let mut needs = BTreeSet::new();
         for actor in &ctx.actors {
-            if !self.rule(actor)?.direct {
+            if !self.allows_direct(actor) {
                 needs.insert(actor.as_str());
             }
         }
@@ -248,7 +370,7 @@ impl Boundary {
         };
         for chain in proofs {
             let first = chain.first().ok_or(AccessError::Forbidden)?;
-            if chain.len() > 16 || !self.rule(&first.terms.issuer)?.direct {
+            if chain.len() > 16 || !self.allows_direct(&first.terms.issuer) {
                 return Err(AccessError::Forbidden);
             }
             let mut current = first.terms.issuer.as_str();
@@ -298,18 +420,26 @@ impl Boundary {
     }
 }
 
-fn read(db: &Store, key: &str) -> Result<(u32, Boundary)> {
+fn read(db: &Store, key: &str) -> Result<(u32, Boundary, Option<RoutePolicy>)> {
     let row = db.query_one(
         "SELECT revision,rules FROM boundaries WHERE scope=?",
         &[key.into()],
         |row| Ok((row.get::<u32>(0)?, row.get::<String>(1)?)),
     )?;
     match row {
-        None => Ok((0, Boundary::default())),
-        Some((n, json)) => Ok((
-            n,
-            serde_json::from_str(&json).map_err(|_| AccessError::Storage)?,
-        )),
+        None => Ok((0, Boundary::default(), None)),
+        Some((n, json)) => {
+            if let Ok(stored) = serde_json::from_str::<Stored>(&json) {
+                Ok((n, stored.boundary, Some(stored.route)))
+            } else {
+                // Pre-migration rows carry no network or peer permission.
+                Ok((
+                    n,
+                    serde_json::from_str(&json).map_err(|_| AccessError::Storage)?,
+                    None,
+                ))
+            }
+        }
     }
 }
 
@@ -336,6 +466,25 @@ impl Book {
         Ok(self)
     }
 
+    /// Configure the minimum route for each scope, before cloning the book.
+    /// Returning None excludes the scope. Without this hook, a runtime editor
+    /// may only narrow explicit policies already installed by the host.
+    pub fn with_route_limit(
+        mut self,
+        limit: impl Fn(&Scope) -> Option<RoutePolicy> + Send + Sync + 'static,
+    ) -> Result<Self> {
+        std::sync::Arc::get_mut(&mut self.0)
+            .ok_or_else(|| invalid("configure before sharing"))?
+            .route_limit = Some(Box::new(limit));
+        Ok(self)
+    }
+
+    fn route_allowed(&self, scope: &Scope, route: Option<&RoutePolicy>) -> bool {
+        self.0.route_limit.as_ref().is_none_or(|limit| {
+            limit(scope).is_some_and(|minimum| route.is_some_and(|p| p.narrows(&minimum)))
+        })
+    }
+
     fn scope_key(&self, scope: &Scope) -> Result<String> {
         if !identity(&scope.group) || !identity(&scope.host) || !identity(&scope.method) {
             return Err(invalid("expected exact group, host and method"));
@@ -347,12 +496,53 @@ impl Book {
     pub fn boundary(&self, scope: &Scope) -> Result<(u32, Boundary)> {
         let key = self.scope_key(scope)?;
         let db = self.db()?;
+        let (rev, rules, _) = read(&db, &key)?;
+        Ok((rev, rules))
+    }
+
+    pub fn policy(&self, scope: &Scope) -> Result<(u32, Boundary, Option<RoutePolicy>)> {
+        let key = self.scope_key(scope)?;
+        let db = self.db()?;
         read(&db, &key)
     }
 
-    /// Host-only policy installation. Not exposed as a caller-controlled RPC.
-    /// Edits invalidate all previous chains and leases on this exact scope.
+    /// Host-only edit. Chains bind an exact revision. Direct sessions depend
+    /// on the ceiling, route and their own actors, so unrelated edits survive.
     pub fn replace_boundary(&self, scope: &Scope, expected: u32, rules: &Boundary) -> Result<u32> {
+        self.install(scope, expected, rules, None, false)
+    }
+
+    /// Install or narrow an explicit route and change actor grants atomically.
+    /// Generic grant edits never erase it. To change destination or trust
+    /// domain, provision a different exact scope.
+    pub fn replace_policy(
+        &self,
+        scope: &Scope,
+        expected: u32,
+        rules: &Boundary,
+        route: &RoutePolicy,
+    ) -> Result<u32> {
+        self.install(scope, expected, rules, Some(route), false)
+    }
+
+    pub(super) fn edit_policy(
+        &self,
+        scope: &Scope,
+        expected: u32,
+        rules: &Boundary,
+        route: &RoutePolicy,
+    ) -> Result<u32> {
+        self.install(scope, expected, rules, Some(route), true)
+    }
+
+    fn install(
+        &self,
+        scope: &Scope,
+        expected: u32,
+        rules: &Boundary,
+        route: Option<&RoutePolicy>,
+        runtime: bool,
+    ) -> Result<u32> {
         let key = self.scope_key(scope)?;
         if rules.members.keys().any(|x| !identity(x)) {
             return Err(invalid("invalid actor"));
@@ -361,8 +551,33 @@ impl Book {
             return Err(AccessError::Forbidden);
         }
         let revision = expected.checked_add(1).ok_or(AccessError::Storage)?;
-        let encoded = encode(rules)?;
         let db = self.db()?;
+        let (seen, prior, older) = read(&db, &key)?;
+        if seen != expected {
+            return Err(invalid("stale boundary revision"));
+        }
+        if (runtime && older.is_none() && self.0.route_limit.is_none())
+            || !self.route_allowed(scope, route.or(older.as_ref()))
+        {
+            return Err(AccessError::Forbidden);
+        }
+        let encoded = if let Some(route) = route.or(older.as_ref()) {
+            if !route.ingress.valid()
+                || route
+                    .egress
+                    .as_ref()
+                    .is_some_and(|p| !p.valid() || matches!(p, Protection::LocalOnly))
+                || older.as_ref().is_some_and(|o| !route.narrows(o))
+            {
+                return Err(AccessError::Forbidden);
+            }
+            encode(&Stored {
+                boundary: rules.clone(),
+                route: route.clone(),
+            })?
+        } else {
+            encode(rules)?
+        };
         let mut active = self.0.authority.lock().map_err(|_| AccessError::Storage)?;
         let changed = if expected == 0 {
             db.execute(
@@ -383,7 +598,16 @@ impl Book {
         if changed != 1 {
             return Err(invalid("stale boundary revision"));
         }
-        active.remove(&Dependency::Scope(key));
+        let changed_path = route.is_some() && route != older.as_ref();
+        active.retain(|dep| match dep {
+            Dependency::Scope(s) if *s == key => false,
+            Dependency::Actor(s, actor) if *s == key => {
+                !changed_path
+                    && prior.enabled == rules.enabled
+                    && prior.members.get(actor) == rules.members.get(actor)
+            }
+            _ => true,
+        });
         Ok(revision)
     }
 
@@ -409,7 +633,7 @@ impl Book {
         scope: &Scope,
         proofs: &[Vec<Certificate>],
     ) -> Result<Lease> {
-        self.open(ctx, scope, proofs, None)
+        self.open(ctx, scope, proofs, None, Evidence::Local)
     }
 
     /// For relayed requests the receiving host supplies the exact payload
@@ -422,7 +646,40 @@ impl Book {
         opening: &Opening,
         payload: &[u8],
     ) -> Result<Lease> {
-        self.open(ctx, scope, proofs, Some((opening, payload)))
+        self.open(
+            ctx,
+            scope,
+            proofs,
+            Some((opening, payload)),
+            Evidence::Local,
+        )
+    }
+
+    /// The workload adapter constructs the channel binding from its verified
+    /// envelope. The opening itself never asserts the connection type.
+    pub fn authorize_workload(
+        &self,
+        ctx: &AuthorityContext,
+        scope: &Scope,
+        proofs: &[Vec<Certificate>],
+        opening: &Opening,
+        payload: &[u8],
+        route: &plexus::Route,
+    ) -> Result<Lease> {
+        if !matches!(route, plexus::Route::PrivateMls {peer, host, group, workload, session}
+            if peer.as_ref() == ctx.principal() && host.as_ref() == scope.host
+            && group.as_ref() == scope.group && workload.as_ref() == scope.method
+            && session.as_ref() == opening.nonce)
+        {
+            return Err(AccessError::Forbidden);
+        }
+        self.open(
+            ctx,
+            scope,
+            proofs,
+            Some((opening, payload)),
+            Evidence::Workload(route),
+        )
     }
 
     fn open(
@@ -431,17 +688,59 @@ impl Book {
         scope: &Scope,
         proofs: &[Vec<Certificate>],
         signed: Option<(&Opening, &[u8])>,
+        evidence: Evidence<'_>,
     ) -> Result<Lease> {
         if ctx.session.clone().revoked().now_or_never().is_some() {
             return Err(AccessError::Forbidden);
         }
         let key = self.scope_key(scope)?;
         let db = self.db()?;
-        let (revision, rules) = read(&db, &key)?;
+        let (revision, rules, route) = read(&db, &key)?;
+        if !self.route_allowed(scope, route.as_ref()) {
+            return Err(AccessError::Forbidden);
+        }
+        let permitted = match evidence {
+            Evidence::Local => route
+                .as_ref()
+                .is_none_or(|p| signed.is_none() && p == &RoutePolicy::local()),
+            Evidence::Peer(call) => route
+                .unwrap_or_else(RoutePolicy::local)
+                .accepts(call, &scope.group),
+            Evidence::Workload(r) => route.as_ref().is_none_or(|p| {
+                p.egress.is_none() && p.ingress.accepts(r, &scope.group, ctx.principal())
+            }),
+        };
+        if !permitted {
+            return Err(AccessError::Forbidden);
+        }
         if !(self.0.ceiling)(scope, &rules) {
             return Err(AccessError::Forbidden);
         }
         let decision = rules.evaluate(scope, revision, ctx, proofs, now()?)?;
+        // A flat revoke is a global veto on this exact actor and target.
+        // A flat grant never supplies missing group or host authority.
+        let mut dependencies = Vec::new();
+        if proofs.is_empty() {
+            dependencies.extend(
+                ctx.actors
+                    .iter()
+                    .map(|a| Dependency::Actor(key.clone(), a.clone())),
+            );
+        } else {
+            dependencies.push(Dependency::Scope(key));
+        }
+        let mut actors = ctx.actors.clone();
+        for cert in proofs.iter().flatten() {
+            actors.insert(cert.terms.issuer.clone());
+            actors.insert(cert.terms.recipient.clone());
+        }
+        for actor in actors {
+            let exact = self.key(&actor, &scope.method, scope.target.clone())?;
+            if self.override_for(&db, &exact)? == Some(false) {
+                return Err(AccessError::Forbidden);
+            }
+            dependencies.push(Dependency::Exact(exact));
+        }
         let receipt = if let Some((intent, payload)) = signed {
             if intent.revision != revision
                 || !identity(&intent.nonce)
@@ -531,18 +830,13 @@ impl Book {
                 }
             })?;
         }
-        active.retain(|_, s| s.receiver_count() != 0);
+        active.retain(|_| true);
         let mut lease = ctx.session.clone();
-        for dep in std::iter::once(Dependency::Scope(key))
+        for dep in dependencies
+            .into_iter()
             .chain(decision.charge.into_keys().map(Dependency::Grant))
         {
-            let mut rx = active
-                .entry(dep)
-                .or_insert_with(|| watch::channel(()).0)
-                .subscribe();
-            lease = lease.and_until(async move {
-                let _ = rx.changed().await;
-            });
+            lease = lease.and_until(active.subscribe(dep).revoked());
         }
         if let Some(deadline) = deadline {
             lease = lease.and_until(async move {
@@ -570,6 +864,12 @@ impl Book {
         move |call| {
             let deny = || plexus::fail("forbidden", "peer grant denied", ());
             let origin = call.origin.ok_or_else(deny)?;
+            // An external identity must never alias a local activation.
+            if origin.principal().starts_with("activation:")
+                || origin.peer().starts_with("activation:")
+            {
+                return Err(deny());
+            }
             let mut ctx = AuthorityContext::new(origin, session(origin).ok_or_else(deny)?);
             for service in call.services {
                 ctx.include(service);
@@ -585,8 +885,8 @@ impl Book {
                 method: call.method.into(),
                 target: serde_json::json!({"params":arguments,"input":call.input}),
             };
-            let lease = book.authorize(&ctx, &scope, &[]).map_err(|_| deny())?;
-            Ok(plexus::PeerLease::until(lease.revoked()))
+            book.open(&ctx, &scope, &[], None, Evidence::Peer(call))
+                .map_err(|_| deny())
         }
     }
 }

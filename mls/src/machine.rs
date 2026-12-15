@@ -421,7 +421,7 @@ impl Serving {
                     },
                 );
                 self.hand(Link {
-                    channel: far,
+                    channel: far.with_group_mls(&principal(&key)),
                     principal: principal(&key),
                     side: Side::Accept,
                 });

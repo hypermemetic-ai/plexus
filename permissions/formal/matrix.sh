@@ -7,3 +7,17 @@ printf 'def decisions : String := "%s"\n' "$bits" >NativeObserved.lean
 computers=$(env -u PLEXUS_DATA cargo run --manifest-path ../Cargo.toml --locked --quiet --example computer_matrix)
 [[ $computers =~ ^[01]{320}$ ]]
 printf 'def computerDecisions : String := "%s"\n' "$computers" >>NativeObserved.lean
+routes=$(env -u PLEXUS_DATA cargo run --manifest-path ../Cargo.toml --locked --quiet --example route_matrix)
+[[ $routes =~ ^[01]{1584}$ ]]
+# Compare a separate block for each entry policy. Keep the complete matrix
+# without requiring a larger evaluator stack.
+for i in 0 1 2; do
+  printf 'def routeDecisions%s : String := "%s"\n' "$i" "${routes:i*528:528}" >>NativeObserved.lean
+done
+printf 'Rust decision matrices: %s authority, %s computer, %s routes\n' "${#bits}" "${#computers}" "${#routes}"
+methods=$(env -u PLEXUS_DATA cargo run --manifest-path ../Cargo.toml --locked --quiet --example method_matrix)
+[[ $methods =~ ^[01]{6144}$ ]]
+for i in {0..11}; do
+  printf 'def methodDecisions%s : String := "%s"\n' "$i" "${methods:i*512:512}" >>NativeObserved.lean
+done
+printf 'Rust service dispatch matrix: %s comparisons\n' "${#methods}"

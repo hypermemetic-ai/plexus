@@ -194,6 +194,10 @@ impl Dial {
             clock,
         )
         .await?;
+        let mut channel = channel;
+        channel.route = crate::Route::MutualTls {
+            peer: peer.as_str().into(),
+        };
         Ok((channel, peer))
     }
 }
@@ -264,6 +268,10 @@ impl Listen {
             clock,
         )
         .await?;
+        let mut channel = channel;
+        channel.route = crate::Route::MutualTls {
+            peer: peer.as_str().into(),
+        };
         Ok((channel, peer))
     }
 

@@ -10,6 +10,10 @@ use std::{
 /// A new decision for an exact peer operation. On remote ingress the authenticated
 /// endpoint is the origin. User assertions in parameters have no authority.
 pub struct PeerCall<'a> {
+    /// Original entry to this process, unchanged by local dispatch.
+    pub ingress: &'a crate::Route,
+    /// A new network hop always needs its own decision.
+    pub egress: Option<&'a crate::Route>,
     pub origin: Option<&'a Caller>,
     pub services: &'a [Caller],
     pub destination: &'a str,
@@ -30,7 +34,17 @@ impl PeerLease {
     pub(crate) fn poll_revoked(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
         std::pin::Pin::new(&mut self.0).poll(cx)
     }
-    pub(crate) fn live(&self) -> bool {
+    /// End on either source, even if the grant is immediately restored.
+    pub fn and_until(self, ending: impl Future<Output = ()> + Send + 'static) -> Self {
+        self.and(Self::until(ending))
+    }
+    pub fn hold<S: futures::Stream>(
+        &self,
+        stream: S,
+    ) -> impl futures::Stream<Item = S::Item> + use<S> {
+        futures::StreamExt::take_until(stream, self.0.clone())
+    }
+    pub fn live(&self) -> bool {
         self.0.clone().now_or_never().is_none()
     }
     pub(crate) fn and(self, other: Self) -> Self {
@@ -45,6 +59,7 @@ pub(crate) fn denied() -> Failure {
 pub(crate) type Policy = Arc<dyn Fn(&PeerCall<'_>) -> Result<PeerLease, Failure> + Send + Sync>;
 #[derive(Clone)]
 pub(crate) struct Chain {
+    pub ingress: crate::Route,
     pub origin: Option<Caller>,
     pub services: Vec<Caller>,
     pub lease: PeerLease,
@@ -64,6 +79,7 @@ impl Outbound {
     pub fn authorize(
         &self,
         remote: Option<&str>,
+        route: &crate::Route,
         method: &str,
         params: Option<&Raw>,
         input: bool,
@@ -86,6 +102,8 @@ impl Outbound {
             remote.filter(|s| !s.is_empty()).ok_or_else(denied)?
         };
         let lease = (e.policy)(&PeerCall {
+            ingress: &chain.ingress,
+            egress: e.local.is_none().then_some(route),
             origin: chain.origin.as_ref(),
             services: &chain.services,
             destination,
@@ -112,6 +130,7 @@ impl Inbound {
     pub(crate) fn take(
         &self,
         id: u32,
+        ingress: &crate::Route,
         caller: Option<&Caller>,
         method: &str,
         params: Option<&Raw>,
@@ -125,6 +144,8 @@ impl Inbound {
                     .ok_or_else(denied)?;
                 let policy = policy.as_ref().ok_or_else(denied)?;
                 let call = PeerCall {
+                    ingress,
+                    egress: None,
                     origin: Some(caller),
                     services: std::slice::from_ref(caller),
                     destination: root,
@@ -133,6 +154,7 @@ impl Inbound {
                     input,
                 };
                 Chain {
+                    ingress: ingress.clone(),
                     origin: Some(caller.clone()),
                     services: vec![caller.clone()],
                     lease: policy(&call)?,

@@ -1,6 +1,6 @@
 # App2 group authorization · executable proof suite
 
-Run `./verify.sh` with Lean 4.8.0, Python 3 and a Rust compiler supporting edition 2024. This rebuilds the decision table from the included Rust fixture and checks all Lean files with warnings as errors. No Lean dependencies. The recorded run used rustc 1.97.1. To extract the Rust blocks again, pass the path to simple-relay/plexus-desktop/src/lib.rs as the sole argument. The extractor checks the source digest.
+Run `./verify.sh` with Lean 4.8.0, Python 3 and a Rust compiler supporting edition 2024. This rebuilds the decision table from the included Rust fixture and checks all Lean files with warnings as errors. No Lean dependencies. The recorded run used rustc 1.97.1. To extract the Rust blocks again, pass the path to simple-relay/plexus-desktop/src/lib.rs as the sole argument. The extractor prints the source digest and compares both extracted authorization blocks byte for byte with the checked fixture.
 
 ## Main claim
 
@@ -10,6 +10,11 @@ For any finite interleaving of bounded policy changes, group events, ticket cons
 
 | File | Evidence | Assumptions and remaining work |
 |---|---|---|
+| Onboarding.lean | The five-host plan reaches a reply on every machine and a saved choice. Removing Axon, browser approval or project setup leaves gaps. Manual pairing has no Axon prerequisite. | Finite plan with working accounts, browser and pre-existing network access. Assumes each modeled operation succeeds and its inputs are accurate. |
+| RoutePolicy.lean | Private entry survives local calls. Plain network and shared group paths are denied. Every forwarded service needs permission. Native checks cover 1,584 ingress and egress cases. | Host and adapters provide verified route, caller, session and exact resource. |
+| LiveAccess.lean | Revoke ends the selected authority. Unrelated edits leave it live. Regrant cannot revive the old session. Default delivery requires the exact destination and an explicit send. | Assumes a complete dependency list and a fresh view of the store. Distributed propagation takes time. |
+| Stamps.lean | For any finite dependency list the largest edit detects any intervening withdrawal even after restoration. Unrelated edits do not change that maximum. | Assumes monotone revision history for the same admission. Restoring old snapshots requires invalidating prior admissions. |
+| Methods.lean | Terminal input requires read and write. Desktop control requires view and control. 64 method and input cases × 32 permission masks × three workloads agree with the native gate. | Finite checks of `Permit::admits`. A newly added RPC needs review and new coverage. |
 | Migration.lean | Import preserves prior limits, requires exact bindings and rejects revoked or stale requests. Rust and Lean agree for all 320 combinations of operation and six permission bits. | Binding, signer verification, the host ceiling and fresh state are assumptions. The comparison exercises Policy::permits, excluding storage, transport and process isolation. |
 | Authority.lean | Induction on grants and traces, authority boundaries, use-only grants, revocation, examples | Trusted initial identity bindings, signatures and registration proofs. Shared secrets can defeat workload isolation. |
 | Services.lean | Induction on local calls preserves the origin and every earlier service ceiling at each later hop. | Services are app principals. Trusted dispatch supplies distinct identities and complete scopes. A new authenticated remote endpoint begins a new chain. |
@@ -32,7 +37,21 @@ revocation cases. These are finite checks. The Lean sequence model assumes
 one ordered verifier. The native code uses expiring nonces instead and
 requires a trusted clock. Neither test establishes full Rust refinement.
 
-The desktop fixture came from simple-relay at
-7330201a841821128fed6dbe23e442fdde6ec3a4. Updating it requires reviewing the
-source and changing the pinned digest in extract.py. It is separate from the
-native authorization matrix.
+Across the five matrices the suite compares 9,136 decisions. The desktop
+fixture began at simple-relay commit 7330201a841821128fed6dbe23e442fdde6ec3a4.
+The verification command below compares the two relevant source slices
+with the checked fixture, so a change elsewhere cannot mask or invalidate
+a matching check. Review a changed slice and its Lean model before replacing
+the fixture. Keep `NativeObserved.lean` in source control and inspect changes.
+
+```sh
+cd permissions
+formal/verify.sh ../../simple-relay/plexus-desktop/src/lib.rs
+```
+
+Lean checks all 16 modules, including dependent models, with warnings as
+errors. `#print axioms` reports dependencies of the main theorems. These
+checks do not verify the Rust compiler, OpenMLS, the host OS, browser storage,
+provider behavior, distributed timing or all UI paths. An authorized prompt
+may exercise an agent's existing tools. Model that authority separately or
+run the provider inside a suitable isolation boundary.

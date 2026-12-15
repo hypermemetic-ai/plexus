@@ -105,7 +105,7 @@ use base::lock;
 pub use base::{Bytes, Caller, Json, Place, Progress, yield_now};
 /// The authenticated user supplied to an activation method.
 pub use base::Caller as User;
-pub use channel::{Channel, pair};
+pub use channel::{Channel, Route, pair};
 pub use credit::{TOP_UP, WINDOW};
 pub use failure::{fail, raw};
 /// The `bytes` crate, whose `Bytes` a [`Channel`] carries.

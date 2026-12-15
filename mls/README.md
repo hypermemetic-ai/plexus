@@ -26,3 +26,19 @@ The group ID binds the scope, direction and fresh package. The test
 `cargo test --locked --test workload` checks a shared directory, a second
 member, regrant, stale frames and independent input. This API is opt-in.
 It does not change the confidentiality of existing shared group traffic.
+
+## Paired computers
+
+A paired roster can have several readers. `paired::accept` requires a
+sender-authenticated group route, checks the browser and host pins, and
+issues two independent two-member welcomes. The browser verifies both and
+destroys the ephemeral endpoints at close. Run the returned pump alongside
+the server under the same revocable lifetime. The returned channel is
+bound to the authenticated browser, group, host, paired workload and
+session. The outer group carries the encrypted records. Even the Plexus
+hello runs inside the private layer. There is no shared-group fallback.
+
+`cargo test --locked --test paired --test workload` exercises both forms
+of private delivery. A trusted host and a trusted client remain necessary.
+Group routing, the timing of requests and directory metadata are visible
+where the corresponding outer layer terminates.
