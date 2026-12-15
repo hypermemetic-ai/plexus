@@ -80,6 +80,7 @@ enum Event {
 pub struct Connection {
     pub(crate) authority: Option<Arc<crate::peer_access::Outbound>>,
     pub(crate) remote: Option<Arc<str>>,
+    pub(crate) route: crate::Route,
     shared: Arc<Shared>,
 }
 
@@ -245,8 +246,20 @@ impl Connection {
             stop,
             open: AtomicUsize::new(0),
         });
-        let Channel { send, receive, binary_input } = channel;
-        let drive = drive(receive, pump(send, frames), Arc::downgrade(&shared), told, said, binary_input);
+        let Channel {
+            send,
+            receive,
+            binary_input,
+            route,
+        } = channel;
+        let drive = drive(
+            receive,
+            pump(send, frames),
+            Arc::downgrade(&shared),
+            told,
+            said,
+            binary_input,
+        );
         let drive = async move {
             let sending_input = async {
                 uploading.for_each_concurrent(None, |job| job).await;
@@ -260,7 +273,15 @@ impl Connection {
         // Ended (`Connection::end`), it stops where it is: dropped, it drops
         // every call's slot, which closes each inbox.
         let drive = Abortable::new(drive, stopped).map(|ran| ran.unwrap_or(Ok(())));
-        (Connection { shared, authority: None, remote: None }, drive)
+        (
+            Connection {
+                shared,
+                authority: None,
+                remote: None,
+                route,
+            },
+            drive,
+        )
     }
 
     /// End the connection now: every call open on it ends with `failure`
@@ -408,9 +429,20 @@ impl Connection {
         if self.shared.ended.get().is_some() {
             return Err(self.shared.closed());
         }
-        let chain = self.authority.as_ref().map(|gate|
-            gate.authorize(self.remote.as_deref(), method, params.as_ref(), input.is_some())
-        ).transpose().map_err(Error::Failed)?;
+        let chain = self
+            .authority
+            .as_ref()
+            .map(|gate| {
+                gate.authorize(
+                    self.remote.as_deref(),
+                    &self.route,
+                    method,
+                    params.as_ref(),
+                    input.is_some(),
+                )
+            })
+            .transpose()
+            .map_err(Error::Failed)?;
         let inbox = Arc::new(Inbox::default());
         // Zero marks exhaustion. Never reuse an ID while a previous call may be live.
         let id = self.shared.next.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| {

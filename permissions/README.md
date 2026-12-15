@@ -70,7 +70,11 @@ let outgoing = lease.hold(output);
 ```
 
 Use `authorize` only on a trusted local call path with its own request
-authentication and replay protection. For relayed calls use `authorize_signed`.
+authentication and replay protection. `authorize_signed` is the legacy
+signed opening for a boundary without an explicit transport requirement.
+A signature on its own cannot satisfy a route policy. For private workload
+openings the authenticated adapter supplies `authorize_workload` with its
+verified binding. An explicit local rule admits only local execution.
 Have the initiating key sign an `Opening` with a fresh nonce, current scope
 revision, Unix-second issuance and exclusive expiry at most 300 seconds later.
 The opening authenticates the specific payload, actor set and ordered paths.
@@ -106,6 +110,9 @@ Axon documents the pinned TLS workflow. Allow is limited to 1–100 uses
 and one day. Cancel stops further registrations. Detach removes a host
 and cancels its originating grant. Workload enforcement must separately
 invalidate access upon removal. Neither operation issues workload grants.
+The `registration.detach` RPC requires `group`, `host` and the current
+`generation` from the inventory. Native callers holding a snapshot use
+`Registry::detach_generation`. A stale removal leaves a replacement alone.
 
 ## Service permissions in Plexus main
 
@@ -141,3 +148,66 @@ Its host is `activation:local_root` and its caller is the authenticated peer.
 Use the transport identity to look up its lease. The receiver trusts the
 sending process to enforce its local actor chain. Use a separately verified
 delegation if the receiver needs independent proof of the original user.
+
+## One decision for the activation and the connection
+
+The application registers the possible edges at startup. Grant or withdraw use
+of those edges at runtime. Mount `permissions` for the administrative RPCs
+and pass the same `Book` to the services. A permission cannot add a missing
+peer dependency or install an activation.
+
+| Entry | Where it is checked | What can change |
+| --- | --- | --- |
+| `Book::with_ceiling` | Every boundary install and open | Trusted host sets the maximum before sharing the book |
+| `Book::with_route_limit` | Every route install and open | Trusted host may set a minimum per scope before sharing the book. A missing scope is denied |
+| `Book::replace_policy` | Atomic revision check | Trusted code installs a boundary and route together. Later policy can only preserve or narrow the explicit route |
+| `permissions.peer-rules` and `permissions.set-peer-rules` | Direct book administrator with Plexus operator authority | Read the current scope, then submit the revision, boundary and route. Stale edits fail |
+| `Book::peer_policy` | Initial admission and each injected peer call | Exact arguments and stream shape, caller, upstream activations, session and transport |
+| `Server::authorize_calls` | Before dispatch | Every installed check must pass. Combine their leases with inherited grants |
+
+A runtime editor can create the first explicit policy only when the host
+has set a route limit for that scope. Otherwise the host must install the
+route first. Replacing a boundary preserves its existing route. A pre-upgrade
+boundary defaults to local-only peer calls. A flat grant cannot add grouped
+authority. A flat denial vetoes the same principal, method and target even
+across different groups. It applies to signed ancestors too.
+
+Use a `RoutePolicy` with one ingress and an optional egress. A local hop
+keeps the original ingress. The egress is present exactly when this operation
+is leaving the process. Bind it to the authenticated destination.
+
+| Protection | Evidence required |
+| --- | --- |
+| `LocalOnly` | In-process origin. No additional encryption is required |
+| `SecurePeer` | The pinned peer on mutual TLS or a private MLS route bound to the peer and group |
+| `PrivateWorkload` | Two-party MLS, exact host, group, workload and authenticated peer with a session binding |
+
+An unverified network link and a shared MLS directory satisfy none of these.
+A private invocation can run inside one process without a second cipher.
+Keep its private ingress requirement on every hop. A later network operation
+needs its own approved outgoing channel. TLS terminating at the directory
+provides no evidence of an end-to-end workload. The host must be trusted
+to bind a route to verified transport state. The receiving activation must
+still validate the session and the actual resource.
+
+## Live permissions on a computer
+
+`computer::Policy` uses the same direct boundary check for the group cap,
+host, app, service, user and browser. `operations_for` intersects the checks
+and enforces read before input and view before control. The host applies
+its own maximum again. `Permit::admits` checks the private session, browser,
+workload family, method and input shape. An explicit allowlist keeps an
+unrelated or newly added method closed. Only the standalone test issuer
+opts in to diagnostic echo. The App2 policy cannot issue that operation.
+
+`Lease` is the runtime's `PeerLease`. Use `Leases<K>` to retire an exact
+dependency with all its subscribers. Direct grants track the actors they
+used. A signed chain also depends on its scope revision. Stream responses
+and input callbacks must stop when their lease ends. `Policy::stamp` stores
+the greatest relevant edit number across the admitted operation and actor
+pairs. A quick revoke and restore changes this stamp. The original lease
+cannot revive. A fresh check may open a new one. Keep the generation and
+the monotonic edit history together when persisting a policy.
+
+See [the service tests](tests/service.rs), [computer checks](tests/computer.rs)
+and [proof boundaries](formal/README.md).

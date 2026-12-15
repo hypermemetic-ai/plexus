@@ -350,7 +350,7 @@ impl Session {
                 self.member.post(&wire::envelope(wire::WINDOW, &id, &[])).await?;
                 if let Some(up) = self.up.take() {
                     let _ = up.send(Ok(Link {
-                        channel: far,
+                        channel: far.with_group_mls(&self.member.machine()),
                         principal: self.member.machine(),
                         side: Side::Dial,
                     }));

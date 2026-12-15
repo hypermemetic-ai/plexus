@@ -1,11 +1,11 @@
 //! A mountable permission service. Applications validate their own target
 //! schema and consult this same book at each protected resource opening.
-use futures::future::{BoxFuture, FutureExt, Shared};
-use futures::{Stream, StreamExt};
+/// The runtime and the grant store share a single revocable lease.
+pub use plexus::PeerLease as Lease;
 use plexus::{Caller, Grant, Json, Store};
 use serde_json::Value;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     sync::{Arc, Mutex},
 };
 
@@ -13,9 +13,40 @@ pub type Entry = Grant<String, String, Value>;
 type Key = (String, String, String);
 type Validate = dyn Fn(&str, &Value) -> Result<(), String> + Send + Sync;
 
+/// Hold leases for exact dependencies under the same lock as the local
+/// authorization decision. Removing a key ends every old lease, even if a
+/// new caller is admitted for that key before any waiter is scheduled.
+pub struct Leases<K>(std::collections::HashMap<K, tokio::sync::watch::Sender<()>>);
+impl<K> Default for Leases<K> {
+    fn default() -> Self {
+        Self(Default::default())
+    }
+}
+impl<K: Eq + std::hash::Hash> Leases<K> {
+    pub fn subscribe(&mut self, key: K) -> Lease {
+        let mut receiver = self
+            .0
+            .entry(key)
+            .or_insert_with(|| tokio::sync::watch::channel(()).0)
+            .subscribe();
+        Lease::until(async move {
+            let _ = receiver.changed().await;
+        })
+    }
+    pub fn remove<Q: ?Sized + Eq + std::hash::Hash>(&mut self, key: &Q)
+    where
+        K: std::borrow::Borrow<Q>,
+    {
+        self.0.remove(key);
+    }
+    pub fn retain(&mut self, mut keep: impl FnMut(&K) -> bool) {
+        self.0.retain(|k, s| s.receiver_count() != 0 && keep(k));
+    }
+}
+
 pub mod authority;
-pub mod registration;
 pub mod computer;
+pub mod registration;
 
 #[derive(Clone)]
 pub struct Book(Arc<Policy>);
@@ -26,9 +57,7 @@ struct Policy {
     db: Mutex<Store>,
     authority: authority::Active,
     ceiling: Box<authority::Ceiling>,
-    // Always take db before leases. Removing a sender permanently ends every
-    // live lease on that exact grant, even if the grant is immediately restored.
-    leases: Mutex<HashMap<Key, tokio::sync::watch::Sender<()>>>,
+    route_limit: Option<Box<authority::RouteLimit>>,
 }
 
 const SCHEMA: &str = "
@@ -72,15 +101,15 @@ impl Book {
             roots: roots.into_iter().collect(),
             baseline,
             validate: Box::new(validate),
-            leases: Mutex::new(HashMap::new()),
             authority: Default::default(),
             ceiling: Box::new(|_, _| false),
+            route_limit: None,
             db: Mutex::new(Store::open("permissions", SCHEMA)),
         })))
     }
 
     fn admin(&self, caller: &Caller) -> bool {
-        caller.peer() == caller.principal() && self.0.roots.contains(caller.peer())
+        !caller.forwarded() && self.0.roots.contains(caller.peer())
     }
 
     fn key(&self, principal: &str, method: &str, target: Value) -> Result<Key, AccessError> {
@@ -113,24 +142,23 @@ impl Book {
         if !self.effective(&db, &k)? {
             return Err(AccessError::Forbidden);
         }
-        let mut active = self.0.leases.lock().map_err(|_| AccessError::Storage)?;
-        active.retain(|_, sender| sender.receiver_count() > 0);
-        let mut granted = active
-            .entry(k)
-            .or_insert_with(|| tokio::sync::watch::channel(()).0)
-            .subscribe();
-        Ok(Lease::until(async move {
-            let _ = granted.changed().await;
-        }))
+        let mut active = self.0.authority.lock().map_err(|_| AccessError::Storage)?;
+        active.retain(|_| true);
+        Ok(active.subscribe(authority::Dependency::Exact(k)))
     }
 
     fn effective(&self, db: &Store, k: &Key) -> Result<bool, AccessError> {
-        let value = db.query_one(
+        Ok(self
+            .override_for(db, k)?
+            .unwrap_or_else(|| self.0.baseline.contains(k)))
+    }
+
+    fn override_for(&self, db: &Store, k: &Key) -> Result<Option<bool>, AccessError> {
+        Ok(db.query_one(
             "SELECT allowed FROM overrides WHERE principal=? AND method=? AND target=?",
             &bind(k),
             |r| r.get::<bool>(0),
-        )?;
-        Ok(value.unwrap_or_else(|| self.0.baseline.contains(k)))
+        )?)
     }
 
     fn request(&self, k: Key) -> Result<PermissionRequest, AccessError> {
@@ -200,41 +228,6 @@ impl Book {
                 Err(AccessError::AlreadyDecided)
             }
         })
-    }
-}
-
-/// What a held stream stands on. It ends once and stays ended: a grant that
-/// was revoked stays revoked for it across an immediate regrant.
-///
-/// [`Book::lease`] gives one that ends when its grant goes. [`Lease::until`]
-/// gives one that ends when any future the application supplies resolves:
-/// the end of the caller's session, for one. [`Lease::and_until`] joins the
-/// two.
-#[derive(Clone)]
-pub struct Lease(Shared<BoxFuture<'static, ()>>);
-impl Lease {
-    /// A lease that ends when `ending` resolves. A caller with no session,
-    /// or nothing else to end it, is `Lease::until(std::future::pending())`.
-    pub fn until(ending: impl Future<Output = ()> + Send + 'static) -> Self {
-        Self(ending.boxed().shared())
-    }
-
-    /// This lease, ended as well when `ending` resolves, whichever is first.
-    pub fn and_until(self, ending: impl Future<Output = ()> + Send + 'static) -> Self {
-        Self::until(async move {
-            futures::future::select(self.0, ending.boxed()).await;
-        })
-    }
-
-    /// Resolves when the lease has ended.
-    pub async fn revoked(self) {
-        self.0.await
-    }
-
-    /// `stream` for as long as the lease lasts: when the lease ends the
-    /// stream ends, and its source is polled no more and dropped with it.
-    pub fn hold<S: Stream>(&self, stream: S) -> impl Stream<Item = S::Item> + use<S> {
-        stream.take_until(self.0.clone())
     }
 }
 
@@ -349,6 +342,42 @@ pub mod permissions {
         pub fn deny(&self, cx: &PermissionCx, id: u32) -> Result<PermissionRequest, AccessError> {
             self.book.decide(&cx.caller, id, false)
         }
+        /// Inspect the exact peer rules as a directly authenticated operator.
+        #[group(deciding)]
+        pub fn peer_rules(&self, cx: &PermissionCx, scope: Json) -> Result<Json, AccessError> {
+            if !self.book.admin(&cx.caller) {
+                return Err(AccessError::Forbidden);
+            }
+            let scope = serde_json::from_str(&scope.0)
+                .map_err(|_| AccessError::Invalid("invalid scope".into()))?;
+            let (revision, boundary, route) = self.book.policy(&scope)?;
+            Ok(Json(
+                serde_json::json!({"revision":revision, "boundary":boundary, "route":route})
+                    .to_string(),
+            ))
+        }
+
+        /// Compare-and-swap the complete decision. The immutable ceiling
+        /// applies and live leases end before this edit returns.
+        #[group(deciding)]
+        pub fn set_peer_rules(
+            &self,
+            cx: &PermissionCx,
+            scope: Json,
+            revision: u32,
+            boundary: Json,
+            route: Json,
+        ) -> Result<u32, AccessError> {
+            if !self.book.admin(&cx.caller) {
+                return Err(AccessError::Forbidden);
+            }
+            let parse = |_| AccessError::Invalid("invalid peer rules".into());
+            let scope = serde_json::from_str(&scope.0).map_err(parse)?;
+            let boundary = serde_json::from_str(&boundary.0).map_err(parse)?;
+            let route = serde_json::from_str(&route.0).map_err(parse)?;
+            self.book.edit_policy(&scope, revision, &boundary, &route)
+        }
+
         /// Add or restore an exact grant immediately.
         #[group(deciding)]
         pub fn grant(
@@ -401,10 +430,10 @@ impl Permissions {
         if !allowed {
             self.book
                 .0
-                .leases
+                .authority
                 .lock()
                 .map_err(|_| AccessError::Storage)?
-                .remove(&k);
+                .remove(&authority::Dependency::Exact(k));
         }
         Ok(())
     }

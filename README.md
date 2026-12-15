@@ -94,9 +94,20 @@ a compatible implementation affects the next request. Withdrawing it or
 changing its interface makes calls fail until a compatible kiln returns.
 Changing the set of peer declarations requires rebuilding the application.
 
-To run the same two activations on different machines, configure the two
-applications with an enrolled MLS member and its machine. Each application
-knows its own end of this link. The kiln can serve a studio without declaring a reverse dependency.
+A local service can process private traffic without encrypting it again.
+`PeerCall::ingress` retains the verified entry route through local services.
+`PeerCall::egress` identifies a new network leg. Install an exact boundary
+and route for each operation and use the same `Book` to edit grants at
+runtime. `Server::authorize_calls` composes an additional admission with
+existing checks. A denied call never reaches its handler. A revoked lease
+ends work that still depends on it.
+
+The following example illustrates how to attach a transport. A plain MLS
+group supplies sender identity only. The permission book rejects shared
+group transport for protected service calls. For actual protected calls
+choose a pinned TLS adapter or an authenticated private workload adapter
+and configure the corresponding [route policy](permissions/README.md).
+The kiln can serve a studio without declaring a reverse dependency.
 
 ```rust
 // On the machine, use the enrolled member's principal.
@@ -481,3 +492,16 @@ as dotted identifiers. An unset variable selects the supplied
 `Option<Vec<Grant<…>>>` defaults. A file replaces the defaults as a unit.
 I/O or parsing failures return an error. The activation validates its targets
 and authorizes calls using the resulting grants.
+
+### Transport adapter migration
+
+Construct channels with `Channel::new`. It starts unverified. The channel
+owns its route so direct struct literals must migrate. `pair()` is for local
+in-process calls. When pumping external traffic into a local pair, call
+`unverified()` on the serving end unless the adapter establishes a stronger
+binding. The pinned TLS adapter records the peer automatically. The trusted
+MLS adapter supplies `with_group_mls` or `with_private_mls` after verifying
+the peer, membership and workload. A caller mismatch loses the binding.
+Never construct route evidence from request arguments. `serve_as` and the
+adapter are trusted code. Cross-process callers need their own authenticated
+identity and session check on receipt.

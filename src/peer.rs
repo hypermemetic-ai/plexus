@@ -160,8 +160,11 @@ fn link(
 ) {
     let first = if side == Side::Dial { 1 } else { 2 };
     let (out, sending) = mpsc::channel::<Bytes>(32);
-    let (mut replies, caller) = endpoint(out.clone(), wire.binary_input);
-    let (mut requests, callee) = endpoint(out, wire.binary_input);
+    let route = wire.route.bound(Some(principal.peer()), true);
+    let (mut replies, mut caller) = endpoint(out.clone(), wire.binary_input);
+    let (mut requests, mut callee) = endpoint(out, wire.binary_input);
+    caller.route = route.clone();
+    callee.route = route;
     let (mut connection, calling) = Connection::numbered(caller, Some(expects), first, 2);
     connection.remote = Some(principal.principal().into());
     let drive = async move {

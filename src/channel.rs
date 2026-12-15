@@ -11,12 +11,63 @@ use futures::{Sink, SinkExt, Stream, StreamExt};
 
 use crate::lock;
 
+/// The runtime carries this information out of band. Unclassified streams
+/// have no route privileges, even when the application authenticates a name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Route {
+    #[default]
+    Unverified,
+    Local,
+    MutualTls {
+        peer: Arc<str>,
+    },
+    /// A shared directory can authenticate senders, but other members have keys.
+    GroupMls {
+        peer: Arc<str>,
+    },
+    /// A fresh two-endpoint workload bound to the authenticated peer.
+    PrivateMls {
+        peer: Arc<str>,
+        host: Arc<str>,
+        group: Arc<str>,
+        workload: Arc<str>,
+        session: Arc<str>,
+    },
+}
+
+impl Route {
+    pub fn peer(&self) -> Option<&str> {
+        match self {
+            Self::PrivateMls { peer, .. } | Self::GroupMls { peer } | Self::MutualTls { peer } => {
+                Some(peer)
+            }
+            _ => None,
+        }
+    }
+
+    // Local pairs are also used to pump external frames. A transport
+    // boundary cannot turn them into trusted in-process calls.
+    pub(crate) fn bound(&self, peer: Option<&str>, transport: bool) -> Self {
+        match self {
+            Self::Local if !transport => Self::Local,
+            _ if self
+                .peer()
+                .is_some_and(|p| !p.is_empty() && Some(p) == peer) =>
+            {
+                self.clone()
+            }
+            _ => Self::Unverified,
+        }
+    }
+}
+
 /// One end of something that carries frames: a pair in memory, a pipe, a
 /// WebSocket. Each `Bytes` is one whole frame; the channel keeps them whole
 /// and in order. A frame sent may be a slice of a buffer that holds others,
 /// and a frame received may be a slice of the buffer it was read into:
 /// neither end copies a frame to make it its own.
 pub struct Channel {
+    pub(crate) route: Route,
     /// This transport preserves binary frames. A sender also requires an
     /// explicit capability from the receiving peer before using them.
     pub binary_input: bool,
@@ -29,7 +80,56 @@ impl Channel {
         send: impl Sink<Bytes, Error = io::Error> + Send + 'static,
         receive: impl Stream<Item = io::Result<Bytes>> + Send + 'static,
     ) -> Channel {
-        Channel { send: Box::pin(send), receive: Box::pin(receive), binary_input: false }
+        Channel {
+            route: Route::Unverified,
+            send: Box::pin(send),
+            receive: Box::pin(receive),
+            binary_input: false,
+        }
+    }
+
+    pub fn route(&self) -> &Route {
+        &self.route
+    }
+
+    /// Trusted adapter entry point, just like Server::serve_as. Call only
+    /// after checking the MLS sender against the live roster.
+    pub fn with_group_mls(mut self, peer: &str) -> Self {
+        self.route = Route::GroupMls { peer: peer.into() };
+        self
+    }
+
+    /// Trusted workload adapters attest only *after* authenticating a
+    /// two-party channel. Never take these values from RPC parameters.
+    pub fn with_private_mls(
+        mut self,
+        peer: &str,
+        host: &str,
+        group: &str,
+        workload: &str,
+        session: &str,
+    ) -> Self {
+        self.route = if [peer, host, group, workload, session]
+            .iter()
+            .all(|x| !x.is_empty())
+        {
+            Route::PrivateMls {
+                peer: peer.into(),
+                host: host.into(),
+                group: group.into(),
+                workload: workload.into(),
+                session: session.into(),
+            }
+        } else {
+            Route::Unverified
+        };
+        self
+    }
+
+    /// Strip in-process provenance when an adapter pumps an external stream.
+    pub fn unverified(mut self) -> Self {
+        self.route = Route::Unverified;
+        self
     }
 
     /// Opt a frame-preserving transport into the binary input extension.
@@ -185,9 +285,18 @@ pub(crate) async fn pump(mut send: Pin<Box<dyn Sink<Bytes, Error = io::Error> + 
     send.close().await
 }
 
-fn end(send: mpsc::UnboundedSender<Vec<Bytes>>, receive: mpsc::UnboundedReceiver<Vec<Bytes>>) -> Channel {
-    let send = Held { send, held: Vec::new() };
-    Channel::new(send, receive.flat_map(futures::stream::iter).map(Ok)).with_binary_input()
+fn end(
+    send: mpsc::UnboundedSender<Vec<Bytes>>,
+    receive: mpsc::UnboundedReceiver<Vec<Bytes>>,
+) -> Channel {
+    let send = Held {
+        send,
+        held: Vec::new(),
+    };
+    let mut channel =
+        Channel::new(send, receive.flat_map(futures::stream::iter).map(Ok)).with_binary_input();
+    channel.route = Route::Local;
+    channel
 }
 
 /// A pair's sending end: frames are held until a flush and go over

@@ -81,3 +81,196 @@ fn legacy_chat_never_gains_terminal_or_desktop() {
     p.forget("browser");
     assert!(!p.permits("chat", "user", "browser", "host"));
 }
+
+fn grant(policy: &mut Policy, op: &str) {
+    for actor in [
+        "cap",
+        "ada",
+        "key:browser",
+        "host",
+        "app:menger",
+        service(op).unwrap(),
+    ] {
+        policy.set(op, actor, true).unwrap();
+    }
+}
+fn permit(ops: &[&str]) -> Permit {
+    Permit {
+        group: "studio".into(),
+        generation: "first".into(),
+        host: "host".into(),
+        user: "ada".into(),
+        browser: "key:browser".into(),
+        revision: 1,
+        operations: ops.iter().map(|x| x.to_string()).collect(),
+    }
+}
+
+#[test]
+fn a_session_tracks_its_own_actors_even_across_a_rapid_restore() {
+    let mut policy = Policy {
+        generation: "first".into(),
+        ..Default::default()
+    };
+    grant(&mut policy, "terminal.write");
+    assert!(
+        policy
+            .operations_for("ada", "key:browser", "host")
+            .is_empty()
+    );
+    grant(&mut policy, "terminal.read");
+    let session = permit(&["terminal.read", "terminal.write"]);
+    let stamp = |p: &Policy| p.stamp("ada", "key:browser", "host", &session.operations);
+    let mut next = policy.clone();
+    assert!(!next.set("terminal.read", "ada", true).unwrap());
+    assert_eq!(next, policy);
+    grant(&mut next, "desktop.view");
+    next.set("terminal.read", "bea", true).unwrap();
+    assert_eq!(stamp(&policy), stamp(&next));
+    assert!(session.still_valid(&policy, &next));
+    let mut other = next.clone();
+    other.generation = "second".into();
+    assert!(!session.still_valid(&policy, &other));
+    for op in ["terminal.read", "terminal.write"] {
+        for actor in [
+            "cap",
+            "ada",
+            "key:browser",
+            "host",
+            "app:menger",
+            "service:terminal",
+        ] {
+            let mut changed = next.clone();
+            changed.set(op, actor, false).unwrap();
+            assert!(!session.still_valid(&policy, &changed));
+            changed.set(op, actor, true).unwrap();
+            assert_eq!(
+                changed.operations_for("ada", "key:browser", "host"),
+                next.operations_for("ada", "key:browser", "host")
+            );
+            assert!(stamp(&changed) > stamp(&next));
+            assert!(!session.still_valid(&policy, &changed));
+            assert!(session.still_valid(&changed, &changed));
+        }
+    }
+    next.forget("key:browser");
+    assert!(!session.still_valid(&policy, &next));
+    assert!(next.operations_for("ada", "key:browser", "host").is_empty());
+    assert!(next.set("unknown", "ada", true).is_err());
+}
+
+#[test]
+fn operations_are_exact_and_input_needs_both_grants() {
+    let read = permit(&["terminal.read"]);
+    let write = permit(&["terminal.write"]);
+    let both = permit(&["terminal.read", "terminal.write"]);
+    for action in ["start", "write", "type", "attach", "resize", "stop"] {
+        let name = format!("locus.{action}");
+        assert!(!read.allows_method(&name, None));
+        assert!(!write.allows_method(&name, None));
+        assert!(both.allows_method(&name, None));
+    }
+    for name in [
+        "locus.sessions",
+        "locus.events",
+        "locus.watch",
+        "locus.screen",
+        "locus._hash",
+    ] {
+        assert!(read.allows_method(name, None));
+        assert!(!write.allows_method(name, None));
+    }
+    let view = permit(&["desktop.view"]);
+    let full = permit(&["desktop.view", "desktop.control"]);
+    let mode = |m| plexus::raw(&json!({"mode":m})).unwrap();
+    assert!(view.allows_method("desktop.open", Some(&mode("view"))));
+    assert!(!view.allows_method("desktop.open", Some(&mode("control"))));
+    assert!(full.allows_method("desktop.open", Some(&mode("control"))));
+    assert!(!full.allows_method("desktop.open", Some(&mode("unknown"))));
+    assert!(!full.allows_method("desktop.open", None));
+    for name in [
+        "desktop.keyboard",
+        "desktop.activate",
+        "desktop.pointer",
+        "desktop.type",
+        "desktop.supervise",
+    ] {
+        assert!(!view.allows_method(name, None));
+        assert!(full.allows_method(name, None));
+    }
+    for name in [
+        "desktop.snapshot",
+        "turn.issue",
+        "rtc.open",
+        "transfer.available",
+        "transfer.receive",
+    ] {
+        assert!(view.allows_method(name, None));
+        assert!(!both.allows_method(name, None));
+    }
+    for name in [
+        "desktop.new",
+        "locus.unknown",
+        "echo.say",
+        "transfer.upload",
+        "transfer.receive.extra",
+        "rtc.new",
+        "turn.new",
+        "other._hash",
+        "other._ir",
+        "computer.admin",
+    ] {
+        assert!(!permit(&OPERATIONS).allows_method(name, None), "{name}");
+    }
+    assert!(!permit(&[]).allows_method("computer.access", None));
+    let diagnostic = permit(&["echo"]);
+    assert!(diagnostic.allows_method("echo.say", None));
+    assert!(!diagnostic.allows_method("echo.start", None));
+    assert!(!diagnostic.allows_method("locus.start", None));
+    assert!(Policy::default().set("echo", "cap", true).is_err());
+}
+
+#[test]
+fn workload_requires_its_own_live_browser_identity_and_route() {
+    use plexus::{PeerCall, Route};
+    let user = Caller::new("key:browser");
+    let scope = permit(&["terminal.read"]);
+    let (wire, _) = plexus::pair();
+    let wire = wire.with_private_mls("key:browser", "host", "studio", "terminal.read", "s");
+    let mut call = PeerCall {
+        origin: Some(&user),
+        ingress: wire.route(),
+        egress: None,
+        services: &[],
+        method: "locus.watch",
+        destination: "locus",
+        params: None,
+        input: false,
+    };
+    assert!(scope.admits(&call, "terminal.read", "s"));
+    assert!(!scope.admits(&call, "terminal.read", "old"));
+    assert!(!scope.admits(&call, "desktop.view", "s"));
+    call.egress = Some(wire.route());
+    assert!(!scope.admits(&call, "terminal.read", "s"));
+    call.egress = None;
+    let other = Caller::new("key:other");
+    call.origin = Some(&other);
+    assert!(!scope.admits(&call, "terminal.read", "s"));
+    call.origin = Some(&user);
+    for ingress in [
+        Route::Unverified,
+        Route::Local,
+        Route::MutualTls {
+            peer: "key:browser".into(),
+        },
+        Route::GroupMls {
+            peer: "key:browser".into(),
+        },
+    ] {
+        let changed = PeerCall {
+            ingress: &ingress,
+            ..call
+        };
+        assert!(!scope.admits(&changed, "terminal.read", "s"));
+    }
+}

@@ -639,7 +639,12 @@ mod traced {
     use crate::trace::{self, Batch, Clock, Frames, Stage};
 
     pub fn channel(channel: Channel, clock: Arc<Clock>) -> Channel {
-        let Channel { send, receive, binary_input } = channel;
+        let Channel {
+            send,
+            receive,
+            binary_input,
+            route,
+        } = channel;
         let read = clock.clone();
         let mut frames = Frames::default();
         let receive = receive.inspect(move |frame| {
@@ -656,7 +661,16 @@ mod traced {
                 trace::stamp(key, Stage::WsMessage);
             }
         });
-        Channel { send: Box::pin(Written { send, clock, batch: Batch::default() }), receive: Box::pin(receive), binary_input }
+        Channel {
+            send: Box::pin(Written {
+                send,
+                clock,
+                batch: Batch::default(),
+            }),
+            receive: Box::pin(receive),
+            binary_input,
+            route,
+        }
     }
 
     /// The sending half: a frame's write to the socket is stamped once the

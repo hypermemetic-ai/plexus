@@ -123,7 +123,13 @@ async fn key_file_peers_read_each_others_principal_across_processes() {
             "{}",
             String::from_utf8_lossy(&output.stdout)
         );
-        let (_, peer) = accepted.unwrap();
+        let (channel, peer) = accepted.unwrap();
+        assert_eq!(
+            channel.route(),
+            &plexus::Route::MutualTls {
+                peer: CALLER.into()
+            }
+        );
         assert_eq!(peer, CALLER);
     })
     .await
@@ -137,7 +143,13 @@ async fn key_file_child() {
         return;
     };
     let dial = Dial::new(&Identity::from_key_file(file).unwrap(), SERVER).unwrap();
-    let (_, peer) = dial.connect(&std::env::var(URL).unwrap()).await.unwrap();
+    let (channel, peer) = dial.connect(&std::env::var(URL).unwrap()).await.unwrap();
+    assert_eq!(
+        channel.route(),
+        &plexus::Route::MutualTls {
+            peer: SERVER.into()
+        }
+    );
     assert_eq!(peer, SERVER);
 }
 

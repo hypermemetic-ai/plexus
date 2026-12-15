@@ -4,14 +4,16 @@ import hashlib, sys, tempfile, subprocess
 here = Path(__file__).resolve().parent
 if len(sys.argv)>1:
     raw=Path(sys.argv[1]).read_bytes()
-    assert hashlib.sha256(raw).hexdigest()=='d480a4af4ea2d1c374ebb77fd8309236d8d6f2d351bff32bc51584628a3f0951'
+    print('desktop source SHA-256',hashlib.sha256(raw).hexdigest())
     src=raw.decode()
     i=src.index('    pub fn permits(&self, principal: &str, control: bool)')
     permits=src[i:src.index('\n}',i)]
     i=src.index('            let ctx = self.context',src.index('        pub fn open(\n'))
     opening=src[i:src.index('            let slot = ctx',i)]
     text=(here/'fixture.in').read_text().replace('@permits',permits).replace('@open',opening)
-    (here/'extracted.rs').write_text(text)
+    if text != (here/'extracted.rs').read_text():
+        raise ValueError('Desktop decision blocks changed. Review the fixture and Lean model.')
+    print('Both desktop authorization blocks match the checked fixture exactly')
 with tempfile.TemporaryDirectory() as tmp:
     exe=Path(tmp)/'gate'
     subprocess.run(['rustc','--edition=2024','-Dwarnings',str(here/'extracted.rs'),'-o',exe],check=True)
