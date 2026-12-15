@@ -310,6 +310,43 @@ impl Registry {
             owner,
         })
     }
+    /// A trusted host admission from the application's authenticated relay.
+    /// Never exposed on the registration RPC. A detached admission cannot be
+    /// imported again. A replacement gets a distinct generation.
+    pub fn paired(
+        &self,
+        group: &str,
+        owner: &str,
+        host: &str,
+        name: &str,
+        admission: i64,
+    ) -> Result<String> {
+        if !key(host) || !identity(group) || owner.is_empty() || name.is_empty() || admission <= 0 {
+            return Err(invalid());
+        }
+        let id = format!("paired:{admission}");
+        let args = [group.into(), host.into(), name.into(), id.as_str().into()];
+        let db = self.db()?;
+        db.transaction(|tx|{
+            if tx.query_one("SELECT 1 FROM registered JOIN sponsors USING(grant_id,gid) WHERE gid=? AND host=? AND name=? AND grant_id=? AND canceled=0",&args,|_|Ok(()))?.is_some(){return Ok(())}
+            tx.execute("DELETE FROM registered WHERE gid=? AND (host=? OR name=?) AND grant_id LIKE 'paired:%' AND grant_id<>?",&args)?;
+            tx.execute("INSERT INTO sponsors VALUES(?,?,?, ?,0,0,0)",&[id.as_str().into(),group.into(),owner.into(),host.into()])?;
+            tx.execute("INSERT INTO registered VALUES(?,?,?,?)",&args)?;
+            Ok(())
+        })?;
+        Ok(id)
+    }
+    /// A forgotten relay admission can no longer keep a directory entry.
+    pub fn retire_paired(&self, group: &str, host: &str, generation: &str) -> Result<()> {
+        if !generation.starts_with("paired:") {
+            return Err(invalid());
+        }
+        self.db()?.execute(
+            "DELETE FROM registered WHERE gid=? AND host=? AND grant_id=?",
+            &[group.into(), host.into(), generation.into()],
+        )?;
+        Ok(())
+    }
     /// Trusted application projection. The caller must check group membership
     /// before sharing a directory. Detach retires the issuing capability too.
     pub fn hosts(&self, group: &str) -> Result<Vec<Host>> {
@@ -338,6 +375,7 @@ impl Registry {
     }
     pub fn detach(&self, caller: &Caller, group: &str, host: &str) -> Result<()> {
         self.manager(caller, group)?;
+        if self.generation(group,host)?.is_some_and(|g|g.starts_with("paired:")){return Err(invalid())}
         let args = [group.into(), host.into()];
         self.db()?.transaction(|tx|{
             tx.execute("UPDATE sponsors SET canceled=1 WHERE grant_id IN (SELECT grant_id FROM registered WHERE gid=? AND host=?)",&args)?;
