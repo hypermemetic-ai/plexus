@@ -6,7 +6,7 @@ lean --version
 rustc --version
 python3 extract.py "$@"
 ./matrix.sh
-for f in Authority Services Dynamic Protocol Effects Observed Desktop Witness NativeObserved Native; do
+for f in Authority Services Dynamic Protocol Effects Observed Desktop Witness NativeObserved Native Migration; do
   echo "Checking $f.lean"
   lean -DwarningAsError=true -o "$f.olean" "$f.lean"
 done

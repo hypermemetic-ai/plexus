@@ -15,6 +15,7 @@ type Validate = dyn Fn(&str, &Value) -> Result<(), String> + Send + Sync;
 
 pub mod authority;
 pub mod registration;
+pub mod computer;
 
 #[derive(Clone)]
 pub struct Book(Arc<Policy>);

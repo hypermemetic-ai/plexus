@@ -10,6 +10,7 @@ For any finite interleaving of bounded policy changes, group events, ticket cons
 
 | File | Evidence | Assumptions and remaining work |
 |---|---|---|
+| Migration.lean | Import preserves prior limits, requires exact bindings and rejects revoked or stale requests. Rust and Lean agree for all 320 combinations of operation and six permission bits. | Binding, signer verification, the host ceiling and fresh state are assumptions. The comparison exercises Policy::permits, excluding storage, transport and process isolation. |
 | Authority.lean | Induction on grants and traces, authority boundaries, use-only grants, revocation, examples | Trusted initial identity bindings, signatures and registration proofs. Shared secrets can defeat workload isolation. |
 | Services.lean | Induction on local calls preserves the origin and every earlier service ceiling at each later hop. | Services are app principals. Trusted dispatch supplies distinct identities and complete scopes. A new authenticated remote endpoint begins a new chain. |
 | Dynamic.lean | Policy updates simulate a fixed upper policy. The monitor rejects consumed sequence numbers, expired requests and tickets from a prior epoch. | A separately protected maximum policy, authenticated complete ticket, monotone time, atomic persistent sequence and epoch updates. A single ordered verifier is modeled. Grant expiry, distributed clocks, policy administration and offline replicas remain open. Widening can reactivate dormant signed grants. |
