@@ -75,7 +75,7 @@ async fn refuses_unpinned_senders_mixed_offers_and_old_protocol() {
         match field {
             "read" | "write" => changed[field] = Value::Null,
             "key" | "id" | "package" => changed["read"][field] = v["write"][field].clone(),
-            "plaintext" => changed = json!({"method":"locus.sessions"}),
+            "plaintext" => changed = json!({"method":"dispatch.sessions"}),
             _ => changed[field] = json!("other"),
         }
         send(&mut a, &changed).await;
@@ -150,7 +150,7 @@ async fn plaintext_after_offer_cannot_be_a_plexus_frame() {
     let (mut wire, _, pump) = accept(b.with_group_mls("browser"), "browser", "host", "group")
         .await
         .unwrap();
-    send(&mut a, &json!({"method":"locus.start"})).await;
+    send(&mut a, &json!({"method":"dispatch.start"})).await;
     assert!(
         timeout(Duration::from_secs(3), pump)
             .await

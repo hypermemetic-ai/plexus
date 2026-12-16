@@ -165,17 +165,17 @@ fn operations_are_exact_and_input_needs_both_grants() {
     let write = permit(&["terminal.write"]);
     let both = permit(&["terminal.read", "terminal.write"]);
     for action in ["start", "write", "type", "attach", "resize", "stop"] {
-        let name = format!("locus.{action}");
+        let name = format!("dispatch.{action}");
         assert!(!read.allows_method(&name, None));
         assert!(!write.allows_method(&name, None));
         assert!(both.allows_method(&name, None));
     }
     for name in [
-        "locus.sessions",
-        "locus.events",
-        "locus.watch",
-        "locus.screen",
-        "locus._hash",
+        "dispatch.sessions",
+        "dispatch.events",
+        "dispatch.watch",
+        "dispatch.screen",
+        "dispatch._hash",
     ] {
         assert!(read.allows_method(name, None));
         assert!(!write.allows_method(name, None));
@@ -210,7 +210,7 @@ fn operations_are_exact_and_input_needs_both_grants() {
     }
     for name in [
         "desktop.new",
-        "locus.unknown",
+        "dispatch.unknown",
         "echo.say",
         "transfer.upload",
         "transfer.receive.extra",
@@ -226,7 +226,7 @@ fn operations_are_exact_and_input_needs_both_grants() {
     let diagnostic = permit(&["echo"]);
     assert!(diagnostic.allows_method("echo.say", None));
     assert!(!diagnostic.allows_method("echo.start", None));
-    assert!(!diagnostic.allows_method("locus.start", None));
+    assert!(!diagnostic.allows_method("dispatch.start", None));
     assert!(Policy::default().set("echo", "cap", true).is_err());
 }
 
@@ -242,8 +242,8 @@ fn workload_requires_its_own_live_browser_identity_and_route() {
         ingress: wire.route(),
         egress: None,
         services: &[],
-        method: "locus.watch",
-        destination: "locus",
+        method: "dispatch.watch",
+        destination: "dispatch",
         params: None,
         input: false,
     };
@@ -272,5 +272,76 @@ fn workload_requires_its_own_live_browser_identity_and_route() {
             ..call
         };
         assert!(!scope.admits(&changed, "terminal.read", "s"));
+    }
+}
+
+#[test]
+fn dispatch_and_legacy_clients_have_identical_grants_and_receipts() {
+    use plexus::{PeerCall, Route};
+    use plexus_permissions::receipt::classify;
+
+    let user = Caller::new("key:browser");
+    for workload in ["paired", "terminal.read", "desktop.view"] {
+        let ingress = Route::PrivateMls {
+            peer: "key:browser".into(),
+            host: "host".into(),
+            group: "studio".into(),
+            workload: workload.into(),
+            session: "s".into(),
+        };
+        for root in ["dispatch", "locus"] {
+            for (method, write) in [
+                ("sessions", false),
+                ("events", false),
+                ("screen", false),
+                ("watch", false),
+                ("_ir", false),
+                ("_hash", false),
+                ("start", true),
+                ("write", true),
+                ("attach", true),
+                ("stop", true),
+                ("resize", true),
+                ("type", true),
+            ] {
+                let name = format!("{root}.{method}");
+                let op = if write {
+                    "terminal.write"
+                } else {
+                    "terminal.read"
+                };
+                assert_eq!(classify(&name, false), Some((op, write)));
+                for input in [false, true] {
+                    let call = PeerCall {
+                        origin: Some(&user),
+                        ingress: &ingress,
+                        egress: None,
+                        services: &[],
+                        method: &name,
+                        destination: root,
+                        params: None,
+                        input,
+                    };
+                    let allowed = workload != "desktop.view" && input == (method == "type");
+                    let reader = permit(&["terminal.read", "desktop.view"]);
+                    let writer = permit(&["terminal.read", "terminal.write", "desktop.view"]);
+                    assert_eq!(
+                        reader.admits(&call, workload, "s"),
+                        allowed && !write,
+                        "{name}"
+                    );
+                    assert_eq!(writer.admits(&call, workload, "s"), allowed, "{name}");
+                }
+            }
+        }
+    }
+    for name in [
+        "locus.unknown",
+        "dispatch.unknown",
+        "dispatch.write.extra",
+        "locus2.start",
+    ] {
+        assert!(!permit(&OPERATIONS).allows_method(name, None));
+        assert_eq!(classify(name, false), None);
     }
 }

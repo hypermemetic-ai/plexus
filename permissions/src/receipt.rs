@@ -40,16 +40,16 @@ pub enum Stage {
 /// Return the required operation and whether an answer belongs in history.
 /// Root and method are checked together on both ends of the channel.
 pub fn classify(name: &str, control: bool) -> Option<(&'static str, bool)> {
-    let (root, method) = name.split_once('.')?;
+    let (root, method) = crate::computer::method_parts(name)?;
     if control && name != "desktop.open" {
         return None;
     }
     Some(match (root, method) {
         ("computer", "access") => ("connect", false),
-        ("locus", "sessions" | "watch" | "screen" | "events" | "_hash" | "_ir") => {
+        ("dispatch", "sessions" | "watch" | "screen" | "events" | "_hash" | "_ir") => {
             ("terminal.read", false)
         }
-        ("locus", "start" | "type" | "write" | "attach" | "resize" | "stop") => {
+        ("dispatch", "start" | "type" | "write" | "attach" | "resize" | "stop") => {
             ("terminal.write", true)
         }
         (
@@ -165,15 +165,15 @@ mod tests {
         r.trace = "sensitive".into();
         assert!(!r.valid());
         r.trace = "1".repeat(32);
-        r.method = "locus.write".into();
+        r.method = "dispatch.write".into();
         assert!(!r.valid());
         r.control = false;
         assert!(r.valid());
-        r.method = "locus.screen".into();
+        r.method = "dispatch.screen".into();
         assert!(!r.valid());
         r.result = ResultKind::Refused;
         assert!(r.valid());
-        r.method = "locus.anything-sensitive".into();
+        r.method = "dispatch.anything-sensitive".into();
         assert!(!r.valid());
     }
 }

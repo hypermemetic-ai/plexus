@@ -177,6 +177,16 @@ pub struct Permit {
     pub revision: u64,
     pub operations: BTreeSet<String>,
 }
+
+/// Both generations of terminal clients reach the same Dispatch methods.
+/// Use the same spelling for grant and receipt classification while retaining
+/// the caller's original address on the actual call and in its receipt.
+pub(crate) fn method_parts(name: &str) -> Option<(&str, &str)> {
+    let (root, method) = name.split_once('.')?;
+    let root = if root == "locus" { "dispatch" } else { root };
+    Some((root, method))
+}
+
 impl Permit {
     /// A private channel is useful only for its original session and browser.
     /// The caller and ingress are supplied by the Plexus runtime.
@@ -187,24 +197,22 @@ impl Permit {
         };
         // Restrict again at dispatch even when the signed permit includes
         // several services. Only the paired connection can carry both.
-        let root = call.method.split_once('.').map(|(r, _)| r);
+        let Some((root, method)) = method_parts(call.method) else {
+            return false;
+        };
         let family = match workload {
             "paired" => true,
             "terminal.read" => {
-                self.operations.contains("terminal.read")
-                    && matches!(root, Some("computer" | "locus"))
+                self.operations.contains("terminal.read") && matches!(root, "computer" | "dispatch")
             }
             "desktop.view" => {
                 self.operations.contains("desktop.view")
-                    && matches!(
-                        root,
-                        Some("computer" | "desktop" | "turn" | "rtc" | "transfer")
-                    )
+                    && matches!(root, "computer" | "desktop" | "turn" | "rtc" | "transfer")
             }
             _ => false,
         };
         family
-            && call.input == (call.method == "locus.type")
+            && call.input == (root == "dispatch" && method == "type")
             && call
                 .origin
                 .is_some_and(|c| !c.forwarded() && c.principal() == self.browser)
@@ -216,7 +224,7 @@ impl Permit {
     }
 
     pub fn allows_method(&self, name: &str, raw: Option<&plexus::Raw>) -> bool {
-        let Some((root, method)) = name.split_once('.') else {
+        let Some((root, method)) = method_parts(name) else {
             return false;
         };
         let has = |s: &str| self.operations.contains(s);
@@ -232,13 +240,13 @@ impl Permit {
         }
         if matches!(method, "_hash" | "_ir") {
             return match root {
-                "locus" => has("terminal.read"),
+                "dispatch" => has("terminal.read"),
                 "desktop" | "turn" | "transfer" | "rtc" => has("desktop.view"),
                 _ => false,
             };
         }
         match root {
-            "locus" => match method {
+            "dispatch" => match method {
                 "sessions" | "watch" | "screen" | "events" => has("terminal.read"),
                 "start" | "type" | "write" | "attach" | "resize" | "stop" => {
                     has("terminal.read") && has("terminal.write")
