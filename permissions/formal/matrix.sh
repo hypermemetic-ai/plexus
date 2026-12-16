@@ -16,8 +16,8 @@ for i in 0 1 2; do
 done
 printf 'Rust decision matrices: %s authority, %s computer, %s routes\n' "${#bits}" "${#computers}" "${#routes}"
 methods=$(env -u PLEXUS_DATA cargo run --manifest-path ../Cargo.toml --locked --quiet --example method_matrix)
-[[ $methods =~ ^[01]{6144}$ ]]
+[[ $methods =~ ^[01]{6336}$ ]]
 for i in {0..11}; do
-  printf 'def methodDecisions%s : String := "%s"\n' "$i" "${methods:i*512:512}" >>NativeObserved.lean
+  printf 'def methodDecisions%s : String := "%s"\n' "$i" "${methods:i*528:528}" >>NativeObserved.lean
 done
 printf 'Rust service dispatch matrix: %s comparisons\n' "${#methods}"

@@ -164,7 +164,7 @@ fn operations_are_exact_and_input_needs_both_grants() {
     let read = permit(&["terminal.read"]);
     let write = permit(&["terminal.write"]);
     let both = permit(&["terminal.read", "terminal.write"]);
-    for action in ["catalog", "start", "write", "type", "attach", "resize", "stop"] {
+    for action in ["catalog", "start", "send", "write", "type", "attach", "resize", "stop"] {
         let name = format!("dispatch.{action}");
         assert!(!read.allows_method(&name, None));
         assert!(!write.allows_method(&name, None));
@@ -300,6 +300,7 @@ fn only_dispatch_calls_get_terminal_grants_and_receipts() {
             ("_hash", false),
             ("catalog", true),
             ("start", true),
+            ("send", true),
             ("write", true),
             ("attach", true),
             ("stop", true),

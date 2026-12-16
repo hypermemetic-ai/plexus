@@ -16,7 +16,7 @@ open Required
 def calls : List Required := [
   describe,
   .read, .read, .read, .read, .read, .read,
-  write, write, write, write, write, write,
+  write, write, write, write, write, write, write, write,
   view, view, view, view, view, view, view, view,
   view, view, view, view, view, view, view, view,
   view, view, view, view, view, view, view, view,

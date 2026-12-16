@@ -15,6 +15,7 @@ fn main() {
         ("dispatch._ir", "", false),
         ("dispatch.catalog", "", false),
         ("dispatch.start", "", false),
+        ("dispatch.send", "", false),
         ("dispatch.type", "", true),
         ("dispatch.write", "", false),
         ("dispatch.stop", "", false),
