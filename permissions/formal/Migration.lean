@@ -52,7 +52,7 @@ theorem allBounds (r : Request) (h : accept r) :
 set_option maxRecDepth 12000
 set_option maxHeartbeats 6000000
 theorem matchesRust :
-    ((List.range 320).map fun i => if granted (i % 64) then '1' else '0') =
+    ((List.range 384).map fun i => if granted (i % 64) then '1' else '0') =
       computerDecisions.data := by decide
 end Migration
 #print axioms Migration.noEscalation

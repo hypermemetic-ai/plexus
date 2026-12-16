@@ -9,6 +9,7 @@ fn signed_renewal_requires_original_request_and_issuer() {
     let issuer = format!("key:{}", hex::encode(key.verifying_key().as_bytes()));
     let permit = Permit {
         harness_history: false,
+        computer_peers: Default::default(),
         provider_peers: Default::default(),
         group: "studio".into(),
         generation: "paired:2".into(),
@@ -39,6 +40,7 @@ fn signed_renewal_requires_original_request_and_issuer() {
         ("group", json!("other")),
         ("generation", json!("paired:3")),
         ("provider_peers", json!({"third":"paired:5"})),
+        ("computer_peers", json!({"third":"paired:5"})),
         ("revision", json!(3)),
         ("operations", json!(["desktop.control"])),
     ] {
@@ -100,6 +102,7 @@ fn grant(policy: &mut Policy, op: &str) {
 fn permit(ops: &[&str]) -> Permit {
     Permit {
         harness_history: false,
+        computer_peers: Default::default(),
         provider_peers: Default::default(),
         group: "studio".into(),
         generation: "first".into(),
@@ -167,6 +170,7 @@ fn a_session_tracks_its_own_actors_even_across_a_rapid_restore() {
 #[test]
 fn management_needs_a_separate_issuer_roster_and_both_terminal_grants() {
     let mut both = permit(&["terminal.read", "terminal.write"]);
+    both.computer_peers.insert("peer".into(), "paired:8".into());
     let mut only_read = permit(&["terminal.read"]);
     let mut only_write = permit(&["terminal.write"]);
     let mut owner = both.clone();
@@ -194,7 +198,7 @@ fn operations_are_exact_and_input_needs_both_grants() {
     let write = permit(&["terminal.write"]);
     let both = permit(&["terminal.read", "terminal.write"]);
     for action in [
-        "catalog", "start", "send", "write", "type", "attach", "resize", "stop",
+        "catalog", "start", "send", "answer", "write", "type", "attach", "resize", "stop",
     ] {
         let name = format!("dispatch.{action}");
         assert!(!read.allows_method(&name, None));
@@ -417,7 +421,17 @@ fn private_history_requires_a_signed_owner_grant() {
         let checked = check(wire.clone()).unwrap();
         assert_eq!(checked, p);
         assert!(checked.allows_method("dispatch.start", None));
-        for name in ["dispatch.history", "dispatch.conversation"] {
+        for name in [
+            "dispatch.history",
+            "dispatch.conversation",
+            "dispatch.threads",
+            "dispatch.thread",
+            "dispatch.delivery",
+            "dispatch.adopt",
+            "dispatch.assign",
+            "dispatch.submit",
+            "dispatch.replicate",
+        ] {
             assert_eq!(checked.allows_method(name, None), owner);
         }
         wire["permit"]["harness_history"] = json!(!owner);
@@ -426,7 +440,7 @@ fn private_history_requires_a_signed_owner_grant() {
 }
 
 #[test]
-fn history_is_read_only_on_the_owners_terminal_route() {
+fn history_and_continuation_require_the_owners_terminal_route() {
     use plexus::{PeerCall, Route};
     use plexus_permissions::receipt::classify;
 
@@ -436,8 +450,24 @@ fn history_is_read_only_on_the_owners_terminal_route() {
     let params = plexus::raw(&json!({"harness_history":true,"canReadHistory":true})).unwrap();
     let mut p = permit(&[]);
     p.provider_peers.insert("peer".into(), "paired:1".into());
-    for name in ["dispatch.history", "dispatch.conversation"] {
-        assert_eq!(classify(name, false), Some(("terminal.write", false)));
+    for (name, audit) in [
+        ("dispatch.history", false),
+        ("dispatch.conversation", false),
+        ("dispatch.threads", false),
+        ("dispatch.thread", false),
+        ("dispatch.delivery", false),
+        ("dispatch.adopt", true),
+        ("dispatch.assign", true),
+        ("dispatch.submit", true),
+        ("dispatch.replicate", true),
+        ("dispatch.answer", true),
+    ] {
+        let operation = if audit {
+            "terminal.write"
+        } else {
+            "terminal.read"
+        };
+        assert_eq!(classify(name, false), Some((operation, audit)));
         for workload in ["paired", "terminal.read", "desktop.view", "chat"] {
             let route = Route::PrivateMls {
                 peer: "key:browser".into(),
@@ -465,9 +495,10 @@ fn history_is_read_only_on_the_owners_terminal_route() {
                     .collect();
                 for owner in [false, true] {
                     p.harness_history = owner;
-                    let allow = owner
+                    let allow = (owner || name == "dispatch.answer")
                         && p.operations.contains("terminal.read")
-                        && p.operations.contains("terminal.write")
+                        && (p.operations.contains("terminal.write")
+                            || (!audit && p.operations.contains("terminal.history")))
                         && matches!(workload, "paired" | "terminal.read");
                     let admits = |c: &PeerCall<'_>| p.admits(c, workload, "live");
                     assert_eq!(admits(&call), allow, "{name} {workload} {mask} {owner}");
@@ -494,4 +525,58 @@ fn history_is_read_only_on_the_owners_terminal_route() {
             }
         }
     }
+}
+
+#[test]
+fn explicit_history_is_independent_of_input_and_retires_legacy_grants() {
+    let mut legacy = Policy {
+        generation: "first".into(),
+        ..Policy::default()
+    };
+    grant(&mut legacy, "terminal.read");
+    grant(&mut legacy, "terminal.write");
+    let mut owner = permit(&["terminal.read", "terminal.write"]);
+    owner.harness_history = true;
+    assert!(owner.can_read_history());
+    let mut explicit = legacy.clone();
+    grant(&mut explicit, "terminal.history");
+    assert!(!owner.still_valid(&legacy, &explicit));
+    owner.operations = explicit.operations_for("ada", "key:browser", "host");
+    assert!(owner.operations.contains("terminal.history"));
+    let mut restored = explicit.clone();
+    restored
+        .set("terminal.history", "key:browser", false)
+        .unwrap();
+    restored
+        .set("terminal.history", "key:browser", true)
+        .unwrap();
+    assert!(!owner.still_valid(&explicit, &restored));
+    explicit
+        .set("terminal.write", "key:browser", false)
+        .unwrap();
+    owner.operations = explicit.operations_for("ada", "key:browser", "host");
+    assert!(owner.can_read_history());
+    for method in [
+        "dispatch.history",
+        "dispatch.conversation",
+        "dispatch.threads",
+        "dispatch.thread",
+        "dispatch.delivery",
+    ] {
+        assert!(owner.allows_method(method, None));
+    }
+    for method in [
+        "dispatch.adopt",
+        "dispatch.assign",
+        "dispatch.submit",
+        "dispatch.answer",
+        "dispatch.replicate",
+    ] {
+        assert!(!owner.allows_method(method, None));
+    }
+    owner.harness_history = false;
+    assert!(!owner.can_read_history());
+    explicit.set("terminal.read", "app:menger", false).unwrap();
+    let operations = explicit.operations_for("ada", "key:browser", "host");
+    assert!(!operations.contains("terminal.history"));
 }

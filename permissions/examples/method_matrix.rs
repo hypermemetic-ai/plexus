@@ -1,5 +1,5 @@
-// One browser, one host, all subsets of five actor-approved operations.
-// Bit 5 is the independently signed ownership grant. No provider roster.
+// One browser, one host, all subsets of six actor-approved operations.
+// Bit 6 is the independently signed ownership grant. No provider roster.
 // Exercise the same gates and route bindings as a real computer dispatch.
 use plexus::{Caller, PeerCall, Route};
 use plexus_permissions::computer::{OPERATIONS, Permit};
@@ -22,9 +22,17 @@ fn main() {
         ("dispatch._ir", "", false),
         ("dispatch.history", "", false),
         ("dispatch.conversation", "", false),
+        ("dispatch.threads", "", false),
+        ("dispatch.thread", "", false),
+        ("dispatch.delivery", "", false),
+        ("dispatch.adopt", "", false),
+        ("dispatch.assign", "", false),
+        ("dispatch.submit", "", false),
+        ("dispatch.replicate", "", false),
         ("dispatch.catalog", "", false),
         ("dispatch.start", "", false),
         ("dispatch.send", "", false),
+        ("dispatch.answer", "", false),
         ("dispatch.type", "", true),
         ("dispatch.write", "", false),
         ("dispatch.stop", "", false),
@@ -90,7 +98,7 @@ fn main() {
             workload: workload.into(),
             session: "live".into(),
         };
-        for mask in 0..64 {
+        for mask in 0..128 {
             let ops = OPERATIONS
                 .iter()
                 .enumerate()
@@ -98,7 +106,8 @@ fn main() {
                 .map(|(_, x)| x.to_string())
                 .collect();
             let permit = Permit {
-                harness_history: mask & (1 << 5) != 0,
+                harness_history: mask & (1 << 6) != 0,
+                computer_peers: Default::default(),
                 provider_peers: Default::default(),
                 browser: "browser".into(),
                 user: "user".into(),

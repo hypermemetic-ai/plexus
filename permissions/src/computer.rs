@@ -36,17 +36,18 @@ impl Rights {
         }
     }
 }
-pub const OPERATIONS: [&str; 5] = [
+pub const OPERATIONS: [&str; 6] = [
     "chat",
     "terminal.read",
     "terminal.write",
     "desktop.view",
     "desktop.control",
+    "terminal.history",
 ];
 pub fn service(op: &str) -> Option<&'static str> {
     Some(match op {
         "chat" => "agent:inbox",
-        "terminal.read" | "terminal.write" => "service:terminal",
+        "terminal.read" | "terminal.write" | "terminal.history" => "service:terminal",
         "desktop.view" | "desktop.control" => "service:desktop",
         _ => return None,
     })
@@ -93,6 +94,7 @@ impl Policy {
             .collect();
         if !ops.contains("terminal.read") {
             ops.remove("terminal.write");
+            ops.remove("terminal.history");
         }
         if !ops.contains("desktop.view") {
             ops.remove("desktop.control");
@@ -169,11 +171,13 @@ impl Policy {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Permit {
-    /// Current peer registrations, signed for a working-group owner only.
-    /// Neither this roster nor terminal.write authorizes a provider transfer.
-    /// Both Locus endpoints must also opt into the named, pinned route.
+    /// Provider provisioning requires a separate roster and host opt-in.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub provider_peers: BTreeMap<String, String>,
+    /// Public registration pins for conversation signatures. No provider
+    /// permission or access to another computer's history is implied.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub computer_peers: BTreeMap<String, String>,
     /// The issuer verified this user owns the selected computer. A shared
     /// terminal grant alone never includes private harness conversations.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -196,6 +200,15 @@ pub fn roster_hash(peers: &BTreeMap<String, String>) -> String {
 }
 
 impl Permit {
+    /// An existing owner-writer permit may predate the history operation.
+    /// Read-only terminals always require explicit, signed history access.
+    pub fn can_read_history(&self) -> bool {
+        self.harness_history
+            && self.operations.contains("terminal.read")
+            && (self.operations.contains("terminal.write")
+                || self.operations.contains("terminal.history"))
+    }
+
     /// A private channel is useful only for its original session and browser.
     /// The caller and ingress are supplied by the Plexus runtime.
     pub fn admits(&self, call: &plexus::PeerCall<'_>, workload: &str, session: &str) -> bool {
@@ -266,12 +279,14 @@ impl Permit {
         match root {
             "dispatch" => match method {
                 "sessions" | "messages" | "watch" | "screen" | "events" => has("terminal.read"),
-                "history" | "conversation" => {
+                "history" | "conversation" | "threads" | "thread" | "delivery" => {
+                    self.can_read_history()
+                }
+                "adopt" | "assign" | "submit" | "replicate" => {
                     self.harness_history && has("terminal.read") && has("terminal.write")
                 }
-                "catalog" | "start" | "send" | "type" | "write" | "attach" | "resize" | "stop" => {
-                    has("terminal.read") && has("terminal.write")
-                }
+                "catalog" | "start" | "send" | "answer" | "type" | "write" | "attach"
+                | "resize" | "stop" => has("terminal.read") && has("terminal.write"),
                 _ => false,
             },
             "desktop" => match method {
@@ -304,6 +319,10 @@ impl Permit {
     pub fn still_valid(&self, old: &Policy, new: &Policy) -> bool {
         self.generation == old.generation
             && self.generation == new.generation
+            // An old owner-writer grant has no history stamp. The first
+            // explicit history policy must retire that grant immediately.
+            && (!self.operations.contains("terminal.read")
+                || old.rights("terminal.history").is_some() == new.rights("terminal.history").is_some())
             && old.revision <= new.revision
             && self
                 .operations
