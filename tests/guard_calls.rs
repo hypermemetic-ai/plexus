@@ -76,3 +76,25 @@ async fn suppress_unreceipted_answers_and_forbid_restricted_forwarding() {
     assert!(stream.next().await.is_none());
     assert_eq!(*finished.lock().unwrap(), ["unavailable", "unavailable"]);
 }
+
+#[tokio::test]
+async fn scoped_auditing_preserves_unaudited_protocol_failures() {
+    let mut server = Server::new();
+    demo::serve(demo::Demo, &mut server, "demo");
+    server.audit_calls(|_| Box::new(|_| {}));
+    server.audit_filter(|caller, _| caller.is_some_and(Caller::restricted));
+    let server = Arc::new(server);
+    for who in [
+        Caller::new("normal"),
+        Caller::new("viewer").restricted_session(),
+    ] {
+        let restricted = who.restricted();
+        let (near, far) = plexus::pair();
+        tokio::spawn(server.serve_as(far, who));
+        let (conn, driver) = Connection::new(near, None);
+        tokio::spawn(driver);
+        let err = conn.call("demo.one", ()).await.unwrap_err();
+        assert_eq!(err.code(), Some("forbidden"));
+        assert_eq!(err.to_string().contains("[trace "), restricted);
+    }
+}
