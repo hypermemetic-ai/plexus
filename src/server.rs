@@ -111,6 +111,7 @@ pub trait CallGuard: Send {
 }
 
 type Guard = Arc<dyn Fn(Option<&Caller>, &str, bool, Option<&Raw>) -> Result<Option<Box<dyn CallGuard>>, Failure> + Send + Sync>;
+type AuditFilter = Arc<dyn Fn(Option<&Caller>, &str) -> bool + Send + Sync>;
 type Done = Box<dyn FnOnce(&'static str) + Send>;
 type Monitor = Arc<dyn Fn(Option<&Caller>, &str, Option<&Raw>) -> Result<Option<Done>, Failure> + Send + Sync>;
 struct Receipt(Option<Done>);
@@ -133,6 +134,7 @@ pub struct Server {
     monitor: Option<Monitor>,
     guard: Option<Guard>,
     audit: Option<crate::audit::Sink>,
+    audit_filter: Option<AuditFilter>,
     admissions: Vec<crate::peer_access::Policy>,
     pub(crate) group: HashMap<String, Arc<crate::bindings::Bindings>>,
     #[cfg(feature = "tokio")]
@@ -167,6 +169,14 @@ impl Server {
         sink: impl Fn(&crate::audit::Call<'_>) -> crate::audit::Finish + Send + Sync + 'static,
     ) {
         self.audit = Some(Arc::new(sink));
+    }
+
+    /// Limit observation and trace references to calls selected by the
+    /// host. Existing unaudited protocols keep their original responses.
+    /// The selector sees the resolved identity, or the known transport
+    /// peer when resolution failed. It cannot grant or refuse a call.
+    pub fn audit_filter(&mut self, filter: impl Fn(Option<&Caller>, &str) -> bool + Send + Sync + 'static) {
+        self.audit_filter = Some(Arc::new(filter));
     }
 
     fn audit_sink(&self) -> Option<&crate::audit::Sink> {
@@ -211,7 +221,7 @@ impl Server {
         if !self.admissions.is_empty() {
             return Some("authorize_calls");
         }
-        if self.audit.is_some() {
+        if self.audit.is_some() || self.audit_filter.is_some() {
             return Some("audit_calls");
         }
         if self.guard.is_some() {
@@ -988,6 +998,10 @@ async fn run(
         };
         if let (Some(start), Some(sink), Some((peer, address))) =
             (received, &server.audit, original)
+            && server.audit_filter.as_ref().is_none_or(|filter| match &resolved {
+                Ok((open, caller, _)) => filter(caller.as_ref(), &open.method),
+                Err(_) => filter(peer.as_ref(), &address),
+            })
         {
             let (caller, method, params) = match &resolved {
                 Ok((open, caller, _)) => {
