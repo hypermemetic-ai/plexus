@@ -59,6 +59,7 @@ pub(crate) fn denied() -> Failure {
 pub(crate) type Policy = Arc<dyn Fn(&PeerCall<'_>) -> Result<PeerLease, Failure> + Send + Sync>;
 #[derive(Clone)]
 pub(crate) struct Chain {
+    pub audit: Option<crate::audit::Link>,
     pub ingress: crate::Route,
     pub origin: Option<Caller>,
     pub services: Vec<Caller>,
@@ -154,6 +155,7 @@ impl Inbound {
                     input,
                 };
                 Chain {
+                    audit: None,
                     ingress: ingress.clone(),
                     origin: Some(caller.clone()),
                     services: vec![caller.clone()],
@@ -165,5 +167,40 @@ impl Inbound {
             return Err(denied());
         }
         Ok(chain)
+    }
+}
+
+impl crate::audit::Span {
+    pub fn outbound(
+        gate: &crate::peer_access::Outbound,
+        route: &crate::Route,
+        method: &str,
+        params: Option<&Raw>,
+        start: std::time::Instant,
+    ) -> Option<Self> {
+        let parent = gate.parent.audit.as_ref()?;
+        let mut services = gate.parent.services.clone();
+        services.push(gate.edge.source.clone());
+        let call = crate::audit::Call {
+            id: crate::audit::Id::EMPTY,
+            wire_id: None,
+            caller: Some(&gate.edge.source),
+            origin: gate.parent.origin.as_ref(),
+            services: &services,
+            ingress: &gate.parent.ingress,
+            egress: Some(route),
+            method,
+            registered: false,
+            grant: None,
+            params,
+        };
+        Some(Self::begin(
+            &parent.sink,
+            Some(parent),
+            call,
+            start,
+            std::time::Duration::ZERO,
+            "peer",
+        ))
     }
 }

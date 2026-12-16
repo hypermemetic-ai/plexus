@@ -58,6 +58,7 @@ mod registry;
 pub use registry::{Activations, Registration, hold, namespace};
 // The dependency order for these modules is checked in tests/module_order.rs.
 mod activation;
+pub mod audit;
 mod base;
 mod channel;
 mod credit;
@@ -126,7 +127,8 @@ pub use store::Store;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod __private {
     pub use crate::input::decode_input;
-    pub use crate::bindings::decode as peer_decode;
+    pub use crate::bindings::{decode as peer_decode, peer_ack, peer_optional};
+    pub use crate::failure::{ack, optional};
     pub use crate::served::{B64, Later, Local, feed, failed, params, stream, fail_stream, stream_with_caller, stream_with_context};
     pub use futures;
     pub use plexus_proto::bytes;

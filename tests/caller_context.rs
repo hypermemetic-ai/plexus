@@ -206,10 +206,10 @@ async fn two_authenticated_users_and_an_anonymous_connection_share_one_activatio
     tokio::spawn(server.serve(far));
     let anonymous = connect(near);
 
-    assert_eq!(read(&anonymous, "guestbook.visitor").await, Value::Null);
+    assert_eq!(read(&anonymous, "guestbook.visitor").await, json!("none"));
     assert_eq!(
         read(&alice, "guestbook.visitor").await,
-        alice_key.principal()
+        json!({"some":alice_key.principal()})
     );
     let (a, b) = tokio::join!(
         alice.call("guestbook.sign", json!({"text":"hello"})),

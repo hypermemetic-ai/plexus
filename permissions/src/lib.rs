@@ -46,6 +46,7 @@ impl<K: Eq + std::hash::Hash> Leases<K> {
 
 pub mod authority;
 pub mod computer;
+pub mod receipt;
 pub mod registration;
 
 #[derive(Clone)]
