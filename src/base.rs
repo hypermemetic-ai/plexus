@@ -40,6 +40,7 @@ pub struct Caller {
     // Vouched for by the process's holder: set only inside the crate, so no
     // sign-in of an application's can make a caller that reads as one.
     held: bool,
+    restricted: bool,
     client: Option<std::net::IpAddr>,
     pub(crate) audit: Option<AuditId>,
 }
@@ -51,6 +52,7 @@ impl Caller {
             via: None,
             session: None,
             held: false,
+            restricted: false,
             client: None,
             audit: None,
         }
@@ -81,6 +83,18 @@ impl Caller {
         self
     }
 
+    /// Mark a server-selected, restricted connection. This flag does not
+    /// grant a role. A host checks both the session and its own restrictions.
+    /// No wire field sets it and it is never forwarded to another service.
+    pub fn restricted_session(mut self) -> Self {
+        self.restricted = true;
+        self
+    }
+
+    pub fn restricted(&self) -> bool {
+        self.restricted
+    }
+
     // The session is the forwarded caller's, never the forwarder's own.
     pub(crate) fn vouch_for(&self, principal: String, session: Option<String>) -> Self {
         Self {
@@ -88,6 +102,7 @@ impl Caller {
             via: Some(self.principal.clone()),
             session: session.map(Into::into),
             held: false,
+            restricted: false,
             client: self.client,
             audit: None,
         }
@@ -100,6 +115,7 @@ impl Caller {
             via: Some(std::sync::Arc::from("holder")),
             session: session.map(Into::into),
             held: true,
+            restricted: false,
             client: None,
             audit: None,
         }
