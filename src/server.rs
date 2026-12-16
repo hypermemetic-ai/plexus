@@ -101,6 +101,17 @@ pub(crate) trait LiveRoutes: Send + Sync {
     fn routes(&self) -> io::Result<Arc<Server>>;
 }
 
+/// A host's per-invocation authorization lease or mandatory receipt.
+/// Called immediately before each validated reply item is released, even
+/// for streams and mounted methods. Failure suppresses the item and ends
+/// the call. Use Drop to handle cancellation before `finish`.
+pub trait CallGuard: Send {
+    fn before_item(&mut self, item: &Raw) -> Result<(), Failure>;
+    fn finish(&mut self, error: Option<&Failure>);
+}
+
+type Guard = Arc<dyn Fn(Option<&Caller>, &str, bool, Option<&Raw>) -> Result<Option<Box<dyn CallGuard>>, Failure> + Send + Sync>;
+type AuditFilter = Arc<dyn Fn(Option<&Caller>, &str) -> bool + Send + Sync>;
 type Done = Box<dyn FnOnce(&'static str) + Send>;
 type Monitor = Arc<dyn Fn(Option<&Caller>, &str, Option<&Raw>) -> Result<Option<Done>, Failure> + Send + Sync>;
 struct Receipt(Option<Done>);
@@ -121,7 +132,9 @@ impl Drop for Receipt {
 pub struct Server {
     pub(crate) inbound: Option<crate::peer_access::Inbound>,
     monitor: Option<Monitor>,
+    guard: Option<Guard>,
     audit: Option<crate::audit::Sink>,
+    audit_filter: Option<AuditFilter>,
     admissions: Vec<crate::peer_access::Policy>,
     pub(crate) group: HashMap<String, Arc<crate::bindings::Bindings>>,
     #[cfg(feature = "tokio")]
@@ -158,12 +171,27 @@ impl Server {
         self.audit = Some(Arc::new(sink));
     }
 
+    /// Limit observation and trace references to calls selected by the
+    /// host. Existing unaudited protocols keep their original responses.
+    /// The selector sees the resolved identity, or the known transport
+    /// peer when resolution failed. It cannot grant or refuse a call.
+    pub fn audit_filter(&mut self, filter: impl Fn(Option<&Caller>, &str) -> bool + Send + Sync + 'static) {
+        self.audit_filter = Some(Arc::new(filter));
+    }
+
     fn audit_sink(&self) -> Option<&crate::audit::Sink> {
         #[cfg(feature = "tokio")]
         if let Some(host) = &self.policy_host {
             return host.audit.as_ref();
         }
         self.audit.as_ref()
+    }
+
+    /// Install a guard on the policy host after identity resolution and
+    /// before dispatch. The bool distinguishes registered local methods
+    /// from arbitrary incoming names, which may contain sensitive values.
+    pub fn guard_calls(&mut self, guard: impl Fn(Option<&Caller>, &str, bool, Option<&Raw>) -> Result<Option<Box<dyn CallGuard>>, Failure> + Send + Sync + 'static) {
+        self.guard = Some(Arc::new(guard));
     }
 
     /// Run at the host before route lookup. A refusal prevents dispatch.
@@ -193,8 +221,11 @@ impl Server {
         if !self.admissions.is_empty() {
             return Some("authorize_calls");
         }
-        if self.audit.is_some() {
+        if self.audit.is_some() || self.audit_filter.is_some() {
             return Some("audit_calls");
+        }
+        if self.guard.is_some() {
+            return Some("guard_calls");
         }
         if self.monitor.is_some() {
             return Some("monitor_calls");
@@ -921,6 +952,7 @@ async fn run(
     #[cfg(feature = "trace")]
     let send = |kind: Kind, body: &[u8]| sent.send(&send, kind, body);
     let mut receipt = Receipt(None);
+    let mut guarded = None;
     let dispatch = async {
         // Admission belongs to this channel. Application-wide guards and
         // further peer bindings belong to its policy host.
@@ -966,6 +998,10 @@ async fn run(
         };
         if let (Some(start), Some(sink), Some((peer, address))) =
             (received, &server.audit, original)
+            && server.audit_filter.as_ref().is_none_or(|filter| match &resolved {
+                Ok((open, caller, _)) => filter(caller.as_ref(), &open.method),
+                Err(_) => filter(peer.as_ref(), &address),
+            })
         {
             let (caller, method, params) = match &resolved {
                 Ok((open, caller, _)) => {
@@ -1038,6 +1074,9 @@ async fn run(
         if let Some(span) = &mut audit {
             span.layer = "policy";
         }
+        if let Some(guard) = &server.guard {
+            guarded = guard(caller.as_ref(), &open.method, routes.methods.contains_key(&open.method), open.params.as_ref())?;
+        }
         if let Some(monitor) = &server.monitor {
             receipt.0 = monitor(caller.as_ref(), &open.method, open.params.as_ref())?;
         }
@@ -1050,6 +1089,14 @@ async fn run(
             }.boxed()),
         };
         let answer = async {
+            let mut deliver = |item: &Raw| -> Result<(), Failure> {
+                let body = crate::failure::reply(item)?;
+                if let Some(guard) = &mut guarded {
+                    guard.before_item(item)?;
+                }
+                send(Kind::Item, body);
+                Ok(())
+            };
             let given = open.params;
             let params = given
                 .clone()
@@ -1086,10 +1133,7 @@ async fn run(
             match handler {
                 Handler::One(f) | Handler::Reflect(f) => {
                     match caught(f(params, context)).await.and_then(|answer| answer) {
-                        Ok(answer) => {
-                            send(Kind::Item, crate::failure::reply(&answer)?);
-                            Ok(())
-                        }
+                        Ok(answer) => deliver(&answer),
                         Err(f) => Err(f),
                     }
                 }
@@ -1111,7 +1155,7 @@ async fn run(
                         take(&credit).await;
                         stamp!(enter { n += 1; (id, n) }, Asked);
                         match caught(items.next()).await {
-                            Ok(Some(Ok(item))) => send(Kind::Item, crate::failure::reply(&item)?),
+                            Ok(Some(Ok(item))) => deliver(&item)?,
                             Ok(Some(Err(f))) | Err(f) => break Err(f),
                             Ok(None) => break Ok(()),
                         }
@@ -1124,12 +1168,12 @@ async fn run(
                     let input = context.input.take();
                     let passed = child.pass_call(mount_keys.as_deref(), &rest, given, context.caller(), input);
                     match passed {
-                        Ok(items) => paced(&credit, items, send).await,
+                        Ok(items) => paced(&credit, items, deliver).await,
                         Err(f) => Err(f),
                     }
                 }
                 #[cfg(not(target_arch = "wasm32"))]
-                Handler::Paced(f) => paced(&credit, f(params, context), send).await,
+                Handler::Paced(f) => paced(&credit, f(params, context), deliver).await,
             }
         };
         // A forwarded call under a session that ends is over with it: the
@@ -1157,6 +1201,9 @@ async fn run(
         dispatch.await
     };
     let mut ended = ended;
+    if let Some(mut guard) = guarded {
+        guard.finish(ended.as_ref().err());
+    }
     if let Some(mut span) = audit {
         // Preserve the typed error code and data. Browsers and command-line
         // callers can copy the public reference straight into Activity.
@@ -1176,7 +1223,7 @@ async fn run(
 
 /// Every credit is passed on to `items` as it arrives, and its items are
 /// written as they come: nothing is made beyond what the caller allowed.
-async fn paced(credit: &Credit, mut items: impl Paced, send: impl Fn(Kind, &[u8])) -> Result<(), Failure> {
+async fn paced(credit: &Credit, mut items: impl Paced, mut deliver: impl FnMut(&Raw) -> Result<(), Failure>) -> Result<(), Failure> {
     let mut run = 0;
     loop {
         run += 1;
@@ -1190,7 +1237,7 @@ async fn paced(credit: &Credit, mut items: impl Paced, send: impl Fn(Kind, &[u8]
         };
         match next {
             Err(n) => items.grant(n),
-            Ok(Some(Ok(item))) => send(Kind::Item, crate::failure::reply(&item)?),
+            Ok(Some(Ok(item))) => deliver(&item)?,
             Ok(Some(Err(f))) => break Err(f),
             Ok(None) => break Ok(()),
         }
