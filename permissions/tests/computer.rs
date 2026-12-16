@@ -8,6 +8,7 @@ fn signed_renewal_requires_original_request_and_issuer() {
     let key = SigningKey::from_bytes(&[1; 32]);
     let issuer = format!("key:{}", hex::encode(key.verifying_key().as_bytes()));
     let permit = Permit {
+        harness_history: false,
         provider_peers: Default::default(),
         group: "studio".into(),
         generation: "paired:2".into(),
@@ -98,6 +99,7 @@ fn grant(policy: &mut Policy, op: &str) {
 }
 fn permit(ops: &[&str]) -> Permit {
     Permit {
+        harness_history: false,
         provider_peers: Default::default(),
         group: "studio".into(),
         generation: "first".into(),
@@ -386,5 +388,110 @@ fn only_dispatch_calls_get_terminal_grants_and_receipts() {
     ] {
         assert!(!permit(&OPERATIONS).allows_method(name, None));
         assert_eq!(classify(name, false), None);
+    }
+}
+
+#[test]
+fn private_history_requires_a_signed_owner_grant() {
+    let key = SigningKey::from_bytes(&[21; 32]);
+    let issuer = format!("key:{}", hex::encode(key.verifying_key().as_bytes()));
+    let nonce = "dc".repeat(32);
+    let check = |value| {
+        serde_json::from_value::<Delegation>(value).unwrap().check(
+            &issuer,
+            nonce.clone(),
+            "host",
+            "ada",
+            "key:browser",
+        )
+    };
+    for owner in [false, true] {
+        let mut p = permit(&["terminal.read", "terminal.write"]);
+        p.harness_history = owner;
+        let mut wire = json!(Delegation::issue(&key, p.clone(), nonce.clone()).unwrap());
+        // Existing delegations omit the grant and must stay ordinary writers.
+        assert_eq!(
+            wire["permit"].get("harness_history"),
+            owner.then_some(&json!(true))
+        );
+        let checked = check(wire.clone()).unwrap();
+        assert_eq!(checked, p);
+        assert!(checked.allows_method("dispatch.start", None));
+        for name in ["dispatch.history", "dispatch.conversation"] {
+            assert_eq!(checked.allows_method(name, None), owner);
+        }
+        wire["permit"]["harness_history"] = json!(!owner);
+        assert!(check(wire).is_err(), "unsigned ownership change");
+    }
+}
+
+#[test]
+fn history_is_read_only_on_the_owners_terminal_route() {
+    use plexus::{PeerCall, Route};
+    use plexus_permissions::receipt::classify;
+
+    let caller = Caller::new("key:browser");
+    let other = Caller::new("key:other");
+    // A caller-supplied claim must not grant authority on a shared terminal.
+    let params = plexus::raw(&json!({"harness_history":true,"canReadHistory":true})).unwrap();
+    let mut p = permit(&[]);
+    p.provider_peers.insert("peer".into(), "paired:1".into());
+    for name in ["dispatch.history", "dispatch.conversation"] {
+        assert_eq!(classify(name, false), Some(("terminal.write", false)));
+        for workload in ["paired", "terminal.read", "desktop.view", "chat"] {
+            let route = Route::PrivateMls {
+                peer: "key:browser".into(),
+                host: "host".into(),
+                group: "studio".into(),
+                workload: workload.into(),
+                session: "live".into(),
+            };
+            let call = PeerCall {
+                origin: Some(&caller),
+                ingress: &route,
+                egress: None,
+                services: &[],
+                method: name,
+                destination: "dispatch",
+                params: Some(&params),
+                input: false,
+            };
+            for mask in 0..(1 << OPERATIONS.len()) {
+                p.operations = OPERATIONS
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| mask & (1 << i) != 0)
+                    .map(|(_, op)| op.to_string())
+                    .collect();
+                for owner in [false, true] {
+                    p.harness_history = owner;
+                    let allow = owner
+                        && p.operations.contains("terminal.read")
+                        && p.operations.contains("terminal.write")
+                        && matches!(workload, "paired" | "terminal.read");
+                    let admits = |c: &PeerCall<'_>| p.admits(c, workload, "live");
+                    assert_eq!(admits(&call), allow, "{name} {workload} {mask} {owner}");
+                    assert!(!p.admits(&call, workload, "expired"));
+                    let different = if workload == "paired" {
+                        "terminal.read"
+                    } else {
+                        "paired"
+                    };
+                    assert!(!p.admits(&call, different, "live"));
+                    assert!(!admits(&PeerCall {
+                        origin: Some(&other),
+                        ..call
+                    }));
+                    assert!(!admits(&PeerCall {
+                        input: true,
+                        ..call
+                    }));
+                    assert!(!admits(&PeerCall {
+                        egress: Some(&route),
+                        ..call
+                    }));
+                }
+            }
+        }
     }
 }

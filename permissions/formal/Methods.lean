@@ -7,7 +7,7 @@ inductive Workload where
   deriving DecidableEq
 
 inductive Required where
-  | describe | read | write | view | control | deny
+  | describe | read | write | history | view | control | deny
   deriving DecidableEq
 
 -- Order matches method_matrix.rs. An unexpected upload, a missing input
@@ -15,7 +15,9 @@ inductive Required where
 open Required
 def calls : List Required := [
   describe,
-  .read, .read, .read, .read, .read, .read,
+  deny, deny, deny, deny, deny, -- no provisioning roster
+  .read, .read, .read, .read, .read, .read, .read,
+  .history, .history,
   write, write, write, write, write, write, write, write,
   view, view, view, view, view, view, view, view,
   view, view, view, view, view, view, view, view,
@@ -34,12 +36,17 @@ def dispatch (work : Workload) (mask : Nat) (call : Required) : Bool :=
   | .describe => terminal || desktop
   | .read => terminal
   | .write => terminal && mask.testBit 2
+  | .history => terminal && mask.testBit 2 && mask.testBit 5
   | .view => desktop
   | .control => desktop && mask.testBit 4
   | .deny => false
 
 theorem writeBound (w : Workload) (m : Nat) (ok : dispatch w m .write) :
     w ≠ .desktop ∧ m.testBit 1 ∧ m.testBit 2 := by
+  simpa [dispatch, and_assoc] using ok
+
+theorem historyBound (w : Workload) (m : Nat) (ok : dispatch w m .history) :
+    w ≠ .desktop ∧ m.testBit 1 ∧ m.testBit 2 ∧ m.testBit 5 := by
   simpa [dispatch, and_assoc] using ok
 
 theorem controlBound (w : Workload) (m : Nat) (ok : dispatch w m .control) :
@@ -56,16 +63,32 @@ theorem matchesRust :
     matrix .paired 8 = methodDecisions1.data ∧
     matrix .paired 16 = methodDecisions2.data ∧
     matrix .paired 24 = methodDecisions3.data ∧
-    matrix .terminal 0 = methodDecisions4.data ∧
-    matrix .terminal 8 = methodDecisions5.data ∧
-    matrix .terminal 16 = methodDecisions6.data ∧
-    matrix .terminal 24 = methodDecisions7.data ∧
-    matrix .desktop 0 = methodDecisions8.data ∧
-    matrix .desktop 8 = methodDecisions9.data ∧
-    matrix .desktop 16 = methodDecisions10.data ∧
-    matrix .desktop 24 = methodDecisions11.data := by
-  exact ⟨by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide⟩
+    matrix .paired 32 = methodDecisions4.data ∧
+    matrix .paired 40 = methodDecisions5.data ∧
+    matrix .paired 48 = methodDecisions6.data ∧
+    matrix .paired 56 = methodDecisions7.data ∧
+    matrix .terminal 0 = methodDecisions8.data ∧
+    matrix .terminal 8 = methodDecisions9.data ∧
+    matrix .terminal 16 = methodDecisions10.data ∧
+    matrix .terminal 24 = methodDecisions11.data ∧
+    matrix .terminal 32 = methodDecisions12.data ∧
+    matrix .terminal 40 = methodDecisions13.data ∧
+    matrix .terminal 48 = methodDecisions14.data ∧
+    matrix .terminal 56 = methodDecisions15.data ∧
+    matrix .desktop 0 = methodDecisions16.data ∧
+    matrix .desktop 8 = methodDecisions17.data ∧
+    matrix .desktop 16 = methodDecisions18.data ∧
+    matrix .desktop 24 = methodDecisions19.data ∧
+    matrix .desktop 32 = methodDecisions20.data ∧
+    matrix .desktop 40 = methodDecisions21.data ∧
+    matrix .desktop 48 = methodDecisions22.data ∧
+    matrix .desktop 56 = methodDecisions23.data := by
+  exact ⟨by decide, by decide, by decide, by decide, by decide, by decide,
+    by decide, by decide, by decide, by decide, by decide, by decide,
+    by decide, by decide, by decide, by decide, by decide, by decide,
+    by decide, by decide, by decide, by decide, by decide, by decide⟩
 end Methods
 #print axioms Methods.writeBound
+#print axioms Methods.historyBound
 #print axioms Methods.controlBound
 #print axioms Methods.matchesRust

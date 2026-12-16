@@ -174,6 +174,10 @@ pub struct Permit {
     /// Both Locus endpoints must also opt into the named, pinned route.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub provider_peers: BTreeMap<String, String>,
+    /// The issuer verified this user owns the selected computer. A shared
+    /// terminal grant alone never includes private harness conversations.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub harness_history: bool,
     pub group: String,
     pub host: String,
     pub user: String,
@@ -262,6 +266,9 @@ impl Permit {
         match root {
             "dispatch" => match method {
                 "sessions" | "messages" | "watch" | "screen" | "events" => has("terminal.read"),
+                "history" | "conversation" => {
+                    self.harness_history && has("terminal.read") && has("terminal.write")
+                }
                 "catalog" | "start" | "send" | "type" | "write" | "attach" | "resize" | "stop" => {
                     has("terminal.read") && has("terminal.write")
                 }
