@@ -490,12 +490,52 @@ impl Server {
         assert!(previous.is_none(), "a descendant guard is already registered at {at}");
     }
 
+    /// Keep a previous wire name for a renamed native root. Only methods
+    /// listed by its old interface are reachable, on the same handlers and
+    /// grants. Discovery advertises the current name. Policy and auditing
+    /// see the name the caller used, so the host must authorize both names.
+    /// Use only for a wire-compatible, non-contextual leaf activation.
+    pub fn alias_interface(&mut self, current: &str, previous_ir: &str) -> io::Result<()> {
+        #[derive(serde::Deserialize)]
+        struct Interface { activation: String, methods: Vec<Named> }
+        #[derive(serde::Deserialize)]
+        struct Named { name: String }
+        let Interface { activation: previous, methods } = serde_json::from_str(previous_ir)?;
+        let invalid = |why| io::Error::new(io::ErrorKind::InvalidInput, why);
+        if !valid_name(current) || !valid_name(&previous) ||
+            self.descendant_gates.contains_key(current) || self.descendant_gates.contains_key(&previous) ||
+            self.group.contains_key(current) || self.peers.is_some() ||
+            self.methods.keys().any(|k| k.split('.').next() == Some(&previous)) ||
+            self.places.iter().any(|e| matches!(e, Entry::Mounted(at, _) if at == &previous))
+        {
+            return Err(invalid("expected a plain root and an unused previous name"));
+        }
+        let mut aliases = HashMap::new();
+        for Named { name } in methods {
+            let Some(method) = self.methods.get(&format!("{current}.{name}")) else {
+                return Err(invalid("missing method in renamed activation"));
+            };
+            if !valid_name(&name) || name.starts_with('_') || method.gate.is_some() ||
+                aliases.insert(format!("{previous}.{name}"), method.clone()).is_some()
+            {
+                return Err(invalid("expected distinct, non-contextual methods"));
+            }
+        }
+        self.reflect(&previous, previous_ir, false)?;
+        self.methods.extend(aliases);
+        Ok(())
+    }
+
     /// Say what is served at `at`: `<at>._ir` answers `ir` and `<at>._hash`
     /// its `hash`, and `_tree` lists every place, with its hash. Natively
     /// `<at>._stores` answers the stores claimed at `at` or below it, as
     /// they are when it is asked (with the `store` feature; else none),
     /// opening none (`plexus::store::Declared`).
     pub fn describe(&mut self, at: &str, ir: &str) -> Result<(), serde_json::Error> {
+        self.reflect(at, ir, true)
+    }
+
+    fn reflect(&mut self, at: &str, ir: &str, listed: bool) -> Result<(), serde_json::Error> {
         #[derive(serde::Deserialize)]
         struct Hashed {
             hash: String,
@@ -503,7 +543,9 @@ impl Server {
         let said = serde_json::from_str::<Hashed>(ir)?.hash;
         let hash = raw(&said).expect("a string is JSON");
         let ir = Raw::parse(ir).map_err(serde::de::Error::custom)?;
-        self.places.push(Entry::Described(Place { place: at.to_owned(), hash: Some(said) }));
+        if listed {
+            self.places.push(Entry::Described(Place { place: at.to_owned(), hash: Some(said) }));
+        }
         for (suffix, value) in [("_ir", ir), ("_hash", hash)] {
             let reflect = Handler::Reflect(Arc::new(move |_, _| future::ready(Ok(value.clone())).boxed()));
             self.register(&format!("{at}.{suffix}"), reflect, None);
