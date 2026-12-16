@@ -169,6 +169,11 @@ impl Policy {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Permit {
+    /// Current peer registrations, signed for a working-group owner only.
+    /// Neither this roster nor terminal.write authorizes a provider transfer.
+    /// Both Locus endpoints must also opt into the named, pinned route.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub provider_peers: BTreeMap<String, String>,
     pub group: String,
     pub host: String,
     pub user: String,
@@ -177,6 +182,15 @@ pub struct Permit {
     pub revision: u64,
     pub operations: BTreeSet<String>,
 }
+/// A host can close approved sessions when a peer is retired without
+/// publishing identities of other registered computers in its policy.
+pub fn roster_hash(peers: &BTreeMap<String, String>) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(
+        serde_json::to_vec(peers).expect("public registrations"),
+    ))
+}
+
 impl Permit {
     /// A private channel is useful only for its original session and browser.
     /// The caller and ingress are supplied by the Plexus runtime.
@@ -193,7 +207,8 @@ impl Permit {
         let family = match workload {
             "paired" => true,
             "terminal.read" => {
-                self.operations.contains("terminal.read") && matches!(root, "computer" | "dispatch")
+                self.operations.contains("terminal.read")
+                    && matches!(root, "computer" | "dispatch" | "provisioning")
             }
             "desktop.view" => {
                 self.operations.contains("desktop.view")
@@ -227,6 +242,15 @@ impl Permit {
         // activation. Neither Policy nor App2 includes it in OPERATIONS.
         if root == "echo" {
             return has("echo") && matches!(method, "_hash" | "_ir" | "say" | "count");
+        }
+        if root == "provisioning" {
+            return has("terminal.read")
+                && has("terminal.write")
+                && !self.provider_peers.is_empty()
+                && matches!(
+                    method,
+                    "_hash" | "_ir" | "links" | "offer" | "accept" | "withdraw"
+                );
         }
         if matches!(method, "_hash" | "_ir") {
             return match root {

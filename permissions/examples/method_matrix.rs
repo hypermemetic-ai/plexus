@@ -7,6 +7,11 @@ fn main() {
     let user = Caller::new("browser");
     let cases = [
         ("computer.access", "", false),
+        ("provisioning._hash", "", false),
+        ("provisioning.links", "", false),
+        ("provisioning.offer", "", false),
+        ("provisioning.accept", "", false),
+        ("provisioning.withdraw", "", false),
         ("dispatch.sessions", "", false),
         ("dispatch.events", "", false),
         ("dispatch.messages", "", false),
@@ -90,6 +95,7 @@ fn main() {
                 .map(|(_, x)| x.to_string())
                 .collect();
             let permit = Permit {
+                provider_peers: Default::default(),
                 browser: "browser".into(),
                 user: "user".into(),
                 group: "group".into(),

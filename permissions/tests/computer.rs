@@ -8,6 +8,7 @@ fn signed_renewal_requires_original_request_and_issuer() {
     let key = SigningKey::from_bytes(&[1; 32]);
     let issuer = format!("key:{}", hex::encode(key.verifying_key().as_bytes()));
     let permit = Permit {
+        provider_peers: Default::default(),
         group: "studio".into(),
         generation: "paired:2".into(),
         host: "host".into(),
@@ -36,6 +37,7 @@ fn signed_renewal_requires_original_request_and_issuer() {
     for (field, value) in [
         ("group", json!("other")),
         ("generation", json!("paired:3")),
+        ("provider_peers", json!({"third":"paired:5"})),
         ("revision", json!(3)),
         ("operations", json!(["desktop.control"])),
     ] {
@@ -96,6 +98,7 @@ fn grant(policy: &mut Policy, op: &str) {
 }
 fn permit(ops: &[&str]) -> Permit {
     Permit {
+        provider_peers: Default::default(),
         group: "studio".into(),
         generation: "first".into(),
         host: "host".into(),
@@ -160,11 +163,37 @@ fn a_session_tracks_its_own_actors_even_across_a_rapid_restore() {
 }
 
 #[test]
+fn management_needs_a_separate_issuer_roster_and_both_terminal_grants() {
+    let mut both = permit(&["terminal.read", "terminal.write"]);
+    let mut only_read = permit(&["terminal.read"]);
+    let mut only_write = permit(&["terminal.write"]);
+    let mut owner = both.clone();
+    for p in [&mut owner, &mut only_read, &mut only_write] {
+        p.provider_peers.insert("peer".into(), "paired:8".into());
+    }
+    for op in ["links", "offer", "accept", "withdraw", "_hash", "_ir"] {
+        let method = format!("provisioning.{op}");
+        for denied in [&only_read, &only_write, &both] {
+            assert!(!denied.allows_method(&method, None))
+        }
+        assert!(owner.allows_method(&method, None));
+    }
+    assert!(!owner.allows_method("provisioning.export", None));
+    both.provider_peers.insert("peer".into(), "paired:9".into());
+    assert_ne!(
+        roster_hash(&both.provider_peers),
+        roster_hash(&owner.provider_peers)
+    );
+}
+
+#[test]
 fn operations_are_exact_and_input_needs_both_grants() {
     let read = permit(&["terminal.read"]);
     let write = permit(&["terminal.write"]);
     let both = permit(&["terminal.read", "terminal.write"]);
-    for action in ["catalog", "start", "send", "write", "type", "attach", "resize", "stop"] {
+    for action in [
+        "catalog", "start", "send", "write", "type", "attach", "resize", "stop",
+    ] {
         let name = format!("dispatch.{action}");
         assert!(!read.allows_method(&name, None));
         assert!(!write.allows_method(&name, None));
@@ -173,6 +202,7 @@ fn operations_are_exact_and_input_needs_both_grants() {
     for name in [
         "dispatch.sessions",
         "dispatch.events",
+        "dispatch.messages",
         "dispatch.watch",
         "dispatch.screen",
         "dispatch._hash",
@@ -317,7 +347,10 @@ fn only_dispatch_calls_get_terminal_grants_and_receipts() {
             } else {
                 "terminal.read"
             };
-            assert_eq!(classify(&name, false), Some((op, write && method != "catalog")));
+            assert_eq!(
+                classify(&name, false),
+                Some((op, write && method != "catalog"))
+            );
             for input in [false, true] {
                 let call = PeerCall {
                     origin: Some(&user),

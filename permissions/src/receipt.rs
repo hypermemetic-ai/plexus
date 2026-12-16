@@ -50,6 +50,8 @@ pub fn classify(name: &str, control: bool) -> Option<(&'static str, bool)> {
             ("terminal.read", false)
         }
         // Project skills are private to writers. Opening the picker sends no input.
+        ("provisioning", "links" | "_hash" | "_ir") => ("terminal.write", false),
+        ("provisioning", "offer" | "accept" | "withdraw") => ("terminal.write", true),
         ("dispatch", "catalog") => ("terminal.write", false),
         ("dispatch", "start" | "send" | "type" | "write" | "attach" | "resize" | "stop") => {
             ("terminal.write", true)
