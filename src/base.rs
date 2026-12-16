@@ -21,6 +21,14 @@ impl<'de> serde::Deserialize<'de> for Json {
     }
 }
 
+/// A hop within a process. IDs are diagnostic labels, never authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AuditId {
+    pub trace: u128,
+    pub span: u128,
+    pub parent: Option<u128>,
+}
+
 /// Who is calling. A method that takes one is refused to a caller who has
 /// not signed in; `Option<&Caller>` lets anyone call and says who, if known.
 /// It is not a parameter a caller sends.
@@ -32,11 +40,37 @@ pub struct Caller {
     // Vouched for by the process's holder: set only inside the crate, so no
     // sign-in of an application's can make a caller that reads as one.
     held: bool,
+    client: Option<std::net::IpAddr>,
+    pub(crate) audit: Option<AuditId>,
 }
 
 impl Caller {
     pub fn new(principal: impl Into<String>) -> Caller {
-        Caller { principal: std::sync::Arc::from(principal.into()), via: None, session: None, held: false }
+        Caller {
+            principal: std::sync::Arc::from(principal.into()),
+            via: None,
+            session: None,
+            held: false,
+            client: None,
+            audit: None,
+        }
+    }
+
+    /// A server-issued diagnostic label for joining application events to
+    /// this invocation. It is absent without a sink and conveys no authority.
+    pub fn audit_id(&self) -> Option<AuditId> {
+        self.audit
+    }
+
+    /// Address resolved by the admitting transport. Diagnostic only. Never
+    /// serialized as a forwarded caller or interpreted as grant authority.
+    pub fn with_client_address(mut self, client: std::net::IpAddr) -> Self {
+        self.client = Some(client);
+        self
+    }
+
+    pub fn client_address(&self) -> Option<std::net::IpAddr> {
+        self.client
     }
 
     /// The same caller, named as one session of its principal. The id is
@@ -49,12 +83,26 @@ impl Caller {
 
     // The session is the forwarded caller's, never the forwarder's own.
     pub(crate) fn vouch_for(&self, principal: String, session: Option<String>) -> Self {
-        Self { principal: principal.into(), via: Some(self.principal.clone()), session: session.map(Into::into), held: false }
+        Self {
+            principal: principal.into(),
+            via: Some(self.principal.clone()),
+            session: session.map(Into::into),
+            held: false,
+            client: self.client,
+            audit: None,
+        }
     }
 
     // A caller the process's holder forwarded: its peer reads `holder`.
     pub(crate) fn held_for(principal: String, session: Option<String>) -> Self {
-        Self { principal: principal.into(), via: Some(std::sync::Arc::from("holder")), session: session.map(Into::into), held: true }
+        Self {
+            principal: principal.into(),
+            via: Some(std::sync::Arc::from("holder")),
+            session: session.map(Into::into),
+            held: true,
+            client: None,
+            audit: None,
+        }
     }
 
     /// The authenticated connection peer, including when it vouches for a user.

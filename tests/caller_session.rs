@@ -72,7 +72,10 @@ async fn a_method_reads_the_session_its_connection_was_served_as() {
     assert_eq!(text(&signed_in, "desk.who").await, "user:ada s-1");
     assert_eq!(text(&other, "desk.who").await, "user:ada s-2");
     assert_eq!(text(&agent, "desk.who").await, "key:ab -");
-    assert_eq!(agent.call("desk.session", ()).await.unwrap().get(), "null");
+    assert_eq!(
+        agent.call("desk.session", ()).await.unwrap().get(),
+        r#""none""#
+    );
 }
 
 #[tokio::test]
@@ -125,7 +128,10 @@ async fn a_trusted_forwarder_carries_the_session_across_the_hop() {
 
     let ada = connect(&front, Caller::new("user:ada").with_session("s-1"));
     assert_eq!(text(&ada, "desk.who").await, "user:ada s-1");
-    assert_eq!(text(&ada, "desk.session").await, "s-1");
+    assert_eq!(
+        ada.call("desk.session", ()).await.unwrap().get(),
+        r#"{"some":"s-1"}"#
+    );
     let bob = connect(&front, Caller::new("user:bob").with_session("s-9"));
     assert_eq!(text(&bob, "desk.who").await, "user:bob s-9");
     let agent = connect(&front, Caller::new("key:ab"));

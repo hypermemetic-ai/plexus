@@ -9,6 +9,13 @@ Start with the crate that owns the interface. A Layers-1 activation imports the 
 
 When a method depends on identity, roles, a tenant or an exact resource, read the [v2 policy subskill](../plexus-v2-policies/SKILL.md) before choosing its signature.
 
+## A failed call always returns an error
+
+- Use `Result<T, E>` with a documented error enum. Propagate refusals, invalid input, dependency failures, timeouts and storage failures. Use `Result<(), E>` for a command that only acknowledges success.
+- `Option<T>` is fine when absence is a normal answer. Use `Result<Option<T>, E>` when a lookup can also fail. `Ok(None)` is a successful miss. `Err(e)` fails the call. Never return a raw null reply or stream item. The native wire represents a top-level option as `"none"` or `{"some": value}`. Generated clients recover the language's optional value.
+- Never turn a failure into `None`, `Ok(false)`, an empty list or a placeholder. The macro checks direct error erasure and literal null replies. It cannot infer business meaning through helpers. Test negative predicates and valid empty results separately. Preserve failures through peer calls and generated clients.
+- Exercise each failure through a real connection. Assert the error code and that a refused write changed no state. Avoid logging request bodies or secrets.
+
 ## A stream you can call
 
 For a new binary crate named `counter` next to the native `plexus/` checkout, use Rust edition 2024 and these dependencies. Adjust the path to the checkout used by the application.
@@ -51,7 +58,7 @@ axon --run ./target/debug/counter counter ticks --count 3
 
 ## Choose the signature
 
-- Return `T` for one answer or `impl Stream<Item = T>` for incremental output. A method that can refuse an opening can return `Result<impl Stream<Item = T>, E>` with a public error enum declared in the activation module. This preserves the stream's item type.
+- Return `T` for one answer or `impl Stream<Item = T>` for incremental output. A method that can refuse an opening can return `Result<impl Stream<Item = T>, E>` with a public error enum declared in the activation module. For a native stream that can fail while running, use `impl Stream<Item = Result<T, E>>`. Combine both as `Result<impl Stream<Item = Result<T, E>>, E>` when needed. The first error terminates the stream and reaches the consumer. WIT currently supports opening failures only.
 - For duplex RPC, take **one** owned `plexus::Input<T>` plus any ordinary parameters. Polling the input grants credit. Each item is a `Result<T, plexus::Failure>`. For uploads, `Input<plexus::Bytes>` also supports negotiated binary frames. Check the macro revision used by the consumer. Revisions with an injection registry enable `injections(input)` on the activation; earlier v2 revisions infer input from the type.
 - Use `#[child] fn kiln(&self) -> &Kiln` for a held local child. A child returning `Box<dyn plexus::Activation>` can hold a `Remote`. The caller uses the same qualified path in both cases. The studio in `plexus-examples/studio/src/lib.rs` serves both kinds.
 - Use the module's generated `IR`, `HASH`, `CLIENT_TS`, and `WIT` to inspect the public contract. `plexus-gen ts interface.json` also generates a TS client from saved IR. Check that parameter names, item types and typed failures match what clients consume.

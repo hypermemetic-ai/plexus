@@ -121,6 +121,7 @@ impl Drop for Receipt {
 pub struct Server {
     pub(crate) inbound: Option<crate::peer_access::Inbound>,
     monitor: Option<Monitor>,
+    audit: Option<crate::audit::Sink>,
     admissions: Vec<crate::peer_access::Policy>,
     pub(crate) group: HashMap<String, Arc<crate::bindings::Bindings>>,
     #[cfg(feature = "tokio")]
@@ -148,6 +149,23 @@ impl Server {
         self.admissions.push(Arc::new(policy));
     }
 
+    /// Observe the actual admission, dispatch and terminal result including
+    /// failures before route lookup. This observer cannot grant or refuse.
+    pub fn audit_calls(
+        &mut self,
+        sink: impl Fn(&crate::audit::Call<'_>) -> crate::audit::Finish + Send + Sync + 'static,
+    ) {
+        self.audit = Some(Arc::new(sink));
+    }
+
+    fn audit_sink(&self) -> Option<&crate::audit::Sink> {
+        #[cfg(feature = "tokio")]
+        if let Some(host) = &self.policy_host {
+            return host.audit.as_ref();
+        }
+        self.audit.as_ref()
+    }
+
     /// Run at the host before route lookup. A refusal prevents dispatch.
     /// The optional callback observes completion, failure or cancellation.
     pub fn monitor_calls(&mut self, monitor: impl Fn(Option<&Caller>, &str, Option<&Raw>) -> Result<Option<Done>, Failure> + Send + Sync + 'static) {
@@ -172,8 +190,15 @@ impl Server {
     /// child's are: by the name of what set it.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn set_apart(&self) -> Option<&'static str> {
-        if !self.admissions.is_empty() { return Some("authorize_calls"); }
-        if self.monitor.is_some() { return Some("monitor_calls"); }
+        if !self.admissions.is_empty() {
+            return Some("authorize_calls");
+        }
+        if self.audit.is_some() {
+            return Some("audit_calls");
+        }
+        if self.monitor.is_some() {
+            return Some("monitor_calls");
+        }
         if let Some(setting) = self.grants.configured() {
             return Some(setting);
         }
@@ -523,7 +548,15 @@ impl Server {
         self.places.push(Entry::Mounted(at.to_owned(), Mount::Child(keys, Arc::new(select))));
     }
 
-    async fn find(&self, host: &Server, address: &str, caller: Option<Caller>, input: bool, opened: Option<&str>) -> Result<(Handler, CallContext), Failure> {
+    async fn find(
+        &self,
+        host: &Server,
+        address: &str,
+        caller: Option<Caller>,
+        input: bool,
+        opened: Option<&str>,
+        audit: &mut Option<crate::audit::Span>,
+    ) -> Result<(Handler, CallContext), Failure> {
         let public_address = opened.unwrap_or(address);
         let not_found = || failure("not-found", &format!("no method {public_address}"));
         if address == "_tree" {
@@ -611,13 +644,27 @@ impl Server {
                         Some(guard) => keys.group(guard.keys)?,
                         None => String::new(),
                     };
-                    return Box::pin(child.find(host, &format!("{place}{group}.{rest}"), caller, input, Some(public_address))).await;
+                    return Box::pin(child.find(
+                        host,
+                        &format!("{place}{group}.{rest}"),
+                        caller,
+                        input,
+                        Some(public_address),
+                        audit,
+                    ))
+                    .await;
                 }
             }
         } else {
             let method = method.expect("a local method or a mount");
             if !reflection && let Some(grant) = method.grant {
+                if let Some(span) = audit.as_mut() {
+                    span.layer = "grant";
+                }
                 host.grants.check(grant, caller.as_ref())?;
+                if let Some(span) = audit.as_mut() {
+                    span.layer = "route";
+                }
             }
             method.handler.clone()
         };
@@ -719,9 +766,25 @@ impl Server {
                         if lock(&calls).insert(id, Running { credit: credit.clone(), abort, input: ingress }).is_some() {
                             return Err(io::Error::new(io::ErrorKind::InvalidData, "duplicate open call id"));
                         }
-                        let invocation = Invocation { id, ingress: entry_route.clone(), open, caller: caller.clone(), held, input };
-                        let ran = run(server.clone(), server.open_routes()?, invocation, out.clone(), credit, calls.clone());
-                        let _ = start.unbounded_send(Abortable::new(ran, registration).map(|_| ()).boxed());
+                        let invocation = Invocation {
+                            received: server.audit_sink().map(|_| std::time::Instant::now()),
+                            id,
+                            ingress: entry_route.clone(),
+                            open,
+                            caller: caller.clone(),
+                            held,
+                            input,
+                        };
+                        let ran = run(
+                            server.clone(),
+                            server.open_routes()?,
+                            invocation,
+                            out.clone(),
+                            credit,
+                            calls.clone(),
+                        );
+                        let _ = start
+                            .unbounded_send(Abortable::new(ran, registration).map(|_| ()).boxed());
                         stamp!((id, 0), Started);
                     }
                     Body::Credit(n) => {
@@ -815,6 +878,7 @@ async fn run_all(mut started: mpsc::UnboundedReceiver<BoxFuture<'static, ()>>) {
 }
 
 struct Invocation {
+    received: Option<std::time::Instant>,
     ingress: crate::Route,
     id: u32,
     open: Open,
@@ -832,7 +896,18 @@ async fn run(
     credit: Arc<Credit>,
     calls: Arc<Mutex<HashMap<u32, Running>>>,
 ) {
-    let Invocation { id, ingress, open, caller, held, input } = invocation;
+    use crate::audit::{Call, Id, Span};
+    let Invocation {
+        id,
+        ingress,
+        open,
+        caller,
+        held,
+        input,
+        received,
+    } = invocation;
+    let queue = received.map(|at| at.elapsed()).unwrap_or_default();
+    let mut audit = None;
     stamp!(enter (id, 0), Running);
     let call = CallId(id);
     let input_state = input.as_ref().map(|input| input.state());
@@ -854,20 +929,96 @@ async fn run(
         let server = channel.policy_host.as_ref().unwrap_or(&channel).clone();
         #[cfg(not(feature = "tokio"))]
         let server = channel.clone();
-        let (open, caller, ending) = server.grants.resolve(open, caller, held, |name, trusted, metadata| {
-            match routes.methods.get(name) {
-                Some(method) if trusted && method.grant.is_some() => Ok(()),
-                Some(method) if metadata && matches!(method.handler, Handler::Reflect(_)) => Ok(()),
-                None if metadata => Err(failure("not-found", &format!("no method {name}"))),
-                _ => Err(failure("forbidden", "this peer may not forward the caller on this method")),
-            }
-        })?;
-        let mut inherited = channel.inbound.as_ref().map(|gate|
-            gate.take(id, &ingress, caller.as_ref(), &open.method, open.params.as_ref(), open.input)
-        ).transpose()?;
+        let original = received.map(|_| (caller.clone(), open.method.clone()));
+        let resolved = server
+            .grants
+            .resolve(open, caller, held, |name, trusted, metadata| {
+                match routes.methods.get(name) {
+                    Some(method) if trusted && method.grant.is_some() => Ok(()),
+                    Some(method) if metadata && matches!(method.handler, Handler::Reflect(_)) => {
+                        Ok(())
+                    }
+                    None if metadata => Err(failure("not-found", &format!("no method {name}"))),
+                    _ => Err(failure(
+                        "forbidden",
+                        "this peer may not forward the caller on this method",
+                    )),
+                }
+            });
+        // No caller or peer identity is reconstructed from an unverified
+        // forwarding envelope. Report failures against the transport peer.
+        let incoming = match &resolved {
+            Ok((open, caller, _)) => channel
+                .inbound
+                .as_ref()
+                .map(|gate| {
+                    gate.take(
+                        id,
+                        &ingress,
+                        caller.as_ref(),
+                        &open.method,
+                        open.params.as_ref(),
+                        open.input,
+                    )
+                })
+                .transpose(),
+            Err(_) => Ok(None),
+        };
+        if let (Some(start), Some(sink), Some((peer, address))) =
+            (received, &server.audit, original)
+        {
+            let (caller, method, params) = match &resolved {
+                Ok((open, caller, _)) => {
+                    (caller.as_ref(), open.method.as_str(), open.params.as_ref())
+                }
+                Err(_) => (peer.as_ref(), address.as_str(), None),
+            };
+            let path = method.contains(['[', ']']).then(|| keyed_path(method));
+            let method = match &path {
+                Some(Ok(path)) => path.name.as_str(),
+                Some(Err(_)) => "_invalid",
+                None => method,
+            };
+            let found = routes.methods.get(method);
+            let chain = incoming.as_ref().ok().and_then(|c| c.as_ref());
+            let call = Call {
+                id: Id::EMPTY,
+                wire_id: Some(id),
+                caller,
+                method,
+                params,
+                origin: chain.map_or(caller, |c| c.origin.as_ref()),
+                services: chain.map_or(&[], |c| &c.services),
+                ingress: chain.map_or(&ingress, |c| &c.ingress),
+                egress: None,
+                registered: found.is_some() || matches!(method, "_tree" | "_operator" | "_as"),
+                grant: found.and_then(|m| m.grant),
+            };
+            let layer = if resolved.is_err() {
+                "identity"
+            } else {
+                "admission"
+            };
+            audit = Some(Span::begin(
+                sink,
+                chain.and_then(|c| c.audit.as_ref()),
+                call,
+                start,
+                queue,
+                layer,
+            ));
+        }
+        let (open, mut caller, ending) = resolved?;
+        if let Some(c) = &mut caller {
+            c.audit = audit.as_ref().map(|span| span.id());
+        }
+        let mut inherited = incoming?;
         if !server.admissions.is_empty() {
             let chain = inherited.get_or_insert_with(|| crate::peer_access::Chain {
-                ingress: ingress.clone(), origin: caller.clone(), services: Vec::new(),
+                audit: None,
+                ingress: ingress.clone(),
+                origin: caller.clone(),
+                services: Vec::new(),
                 lease: crate::PeerLease::until(future::pending()),
             });
             let destination = format!(
@@ -884,6 +1035,9 @@ async fn run(
                 if !chain.lease.live() { return Err(crate::peer_access::denied()); }
             }
         }
+        if let Some(span) = &mut audit {
+            span.layer = "policy";
+        }
         if let Some(monitor) = &server.monitor {
             receipt.0 = monitor(caller.as_ref(), &open.method, open.params.as_ref())?;
         }
@@ -897,30 +1051,48 @@ async fn run(
         };
         let answer = async {
             let given = open.params;
-            let params = given.clone().unwrap_or_else(|| raw(&serde_json::Map::new()).expect("{} is JSON"));
-            let (handler, mut context) = routes.find(&server, &open.method, caller, open.input, None).await?;
+            let params = given
+                .clone()
+                .unwrap_or_else(|| raw(&serde_json::Map::new()).expect("{} is JSON"));
+            if let Some(span) = &mut audit {
+                span.layer = "route";
+            }
+            let (handler, mut context) = routes
+                .find(&server, &open.method, caller, open.input, None, &mut audit)
+                .await?;
+            let audit_link = audit.as_mut().map(|span| span.dispatched("service"));
             // Keep the lifetime on the invocation, even if a handler saves
             // its generated client or returns a stream that outlives setup.
             let _invocation = if context.peers.as_ref().is_some_and(|p| !p.edges.is_empty()) {
                 let (held, closed) = futures::channel::oneshot::channel::<()>();
                 let lifetime = crate::PeerLease::until(closed.map(|_| ()));
                 context.chain = Some(match inherited {
-                    Some(mut chain) => { chain.lease = chain.lease.and(lifetime); chain }
+                    Some(mut chain) => {
+                        chain.audit = audit_link;
+                        chain.lease = chain.lease.and(lifetime);
+                        chain
+                    }
                     None => crate::peer_access::Chain {
-                        ingress, origin: context.caller().cloned(), services: Vec::new(), lease: lifetime,
+                        audit: audit_link,
+                        ingress,
+                        origin: context.caller().cloned(),
+                        services: Vec::new(),
+                        lease: lifetime,
                     },
                 });
                 Some(held)
             } else { None };
             context.input = input;
             match handler {
-                Handler::One(f) | Handler::Reflect(f) => match caught(f(params, context)).await.and_then(|answer| answer) {
-                    Ok(answer) => {
-                        send(Kind::Item, answer.get().as_bytes());
-                        Ok(())
+                Handler::One(f) | Handler::Reflect(f) => {
+                    match caught(f(params, context)).await.and_then(|answer| answer) {
+                        Ok(answer) => {
+                            send(Kind::Item, crate::failure::reply(&answer)?);
+                            Ok(())
+                        }
+                        Err(f) => Err(f),
                     }
-                    Err(f) => Err(f),
-                },
+                }
                 Handler::Many(f) => {
                     let mut items = f(params, context);
                     let mut run = 0;
@@ -939,7 +1111,7 @@ async fn run(
                         take(&credit).await;
                         stamp!(enter { n += 1; (id, n) }, Asked);
                         match caught(items.next()).await {
-                            Ok(Some(Ok(item))) => send(Kind::Item, item.get().as_bytes()),
+                            Ok(Some(Ok(item))) => send(Kind::Item, crate::failure::reply(&item)?),
                             Ok(Some(Err(f))) | Err(f) => break Err(f),
                             Ok(None) => break Ok(()),
                         }
@@ -984,6 +1156,16 @@ async fn run(
     } else {
         dispatch.await
     };
+    let mut ended = ended;
+    if let Some(mut span) = audit {
+        // Preserve the typed error code and data. Browsers and command-line
+        // callers can copy the public reference straight into Activity.
+        if let Err(f) = &mut ended {
+            use std::fmt::Write;
+            let _ = write!(f.message, " [trace {:032x}]", span.id().trace);
+        }
+        span.end(ended.as_ref().err());
+    }
     receipt.finish(if ended.is_ok() { "ok" } else { "error" });
     lock(&calls).remove(&id);
     match ended {
@@ -1008,7 +1190,7 @@ async fn paced(credit: &Credit, mut items: impl Paced, send: impl Fn(Kind, &[u8]
         };
         match next {
             Err(n) => items.grant(n),
-            Ok(Some(Ok(item))) => send(Kind::Item, item.get().as_bytes()),
+            Ok(Some(Ok(item))) => send(Kind::Item, crate::failure::reply(&item)?),
             Ok(Some(Err(f))) => break Err(f),
             Ok(None) => break Ok(()),
         }

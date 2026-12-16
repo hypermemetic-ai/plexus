@@ -312,8 +312,7 @@ impl Connection {
         }
     }
 
-    /// One answer: the last item before the end (`null` if there was
-    /// none). The call is opened now; dropping the future cancels it. Called
+    /// One answer: the last item before the end. An empty stream is an error here. The call is opened now; dropping the future cancels it. Called
     /// on a stream, it reads every item, granting credit as
     /// [`stream`](Connection::stream) does once the first is in, and answers
     /// the last. A call whose end comes with its first item grants nothing.
@@ -352,7 +351,9 @@ impl Connection {
             loop {
                 match future::poll_fn(|cx| call.poll_event(cx)).await {
                     Some(Event::Item(received)) => {
-                        got = Some(item(received));
+                        let value = item(received);
+                        crate::failure::reply(&value).map_err(Error::Failed)?;
+                        got = Some(value);
                         taken += 1;
                         stamp!((call.id, taken), Took);
                         // The rest of the window after the first item is the
@@ -365,7 +366,13 @@ impl Connection {
                     Some(Event::End(end)) => {
                         call.finish();
                         stamp!((call.id, 0), Returned);
-                        return end.map(|()| got.unwrap_or_else(null)).map_err(Error::Failed);
+                        end.map_err(Error::Failed)?;
+                        return got.ok_or_else(|| {
+                            Error::Failed(crate::failure::failure(
+                                "invalid-result",
+                                "method returned no reply",
+                            ))
+                        });
                     }
                     None => {
                         call.finish();
@@ -429,6 +436,21 @@ impl Connection {
         if self.shared.ended.get().is_some() {
             return Err(self.shared.closed());
         }
+        // A local peer is observed at its destination with this parent.
+        // A refusal before handoff, or a remote hop, is observed here.
+        let mut audit = self
+            .authority
+            .as_ref()
+            .filter(|g| g.parent.audit.is_some())
+            .and_then(|g| {
+                crate::audit::Span::outbound(
+                    g,
+                    &self.route,
+                    method,
+                    params.as_ref(),
+                    std::time::Instant::now(),
+                )
+            });
         let chain = self
             .authority
             .as_ref()
@@ -442,7 +464,23 @@ impl Connection {
                 )
             })
             .transpose()
-            .map_err(Error::Failed)?;
+            .map_err(|e| {
+                if let Some(span) = audit.as_mut() {
+                    span.end(Some(&e));
+                }
+                Error::Failed(e)
+            })?;
+        if self
+            .authority
+            .as_ref()
+            .is_some_and(|g| g.edge.local.is_some())
+        {
+            if let Some(span) = audit.take() {
+                span.handoff();
+            }
+        } else if let Some(span) = &mut audit {
+            span.dispatched("remote");
+        }
         let inbox = Arc::new(Inbox::default());
         // Zero marks exhaustion. Never reuse an ID while a previous call may be live.
         let id = self.shared.next.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
@@ -497,8 +535,21 @@ impl Connection {
         } else { None };
         self.shared.tell.unbounded_send(Told::Opened(id, slot)).map_err(|_| self.shared.closed())?;
         self.shared.open.fetch_add(1, Ordering::AcqRel);
-        let mut call = Open { id, inbox, taken: VecDeque::new(), shared: self.shared.clone(), done: false, stop_input, guard: None };
-        let open = plexus_proto::Open { method: method.to_owned(), params, input: with_input };
+        let mut call = Open {
+            audit,
+            id,
+            inbox,
+            taken: VecDeque::new(),
+            shared: self.shared.clone(),
+            done: false,
+            stop_input,
+            guard: None,
+        };
+        let open = plexus_proto::Open {
+            method: method.to_owned(),
+            params,
+            input: with_input,
+        };
         let watcher = if let Some(chain) = chain {
             let records = self.authority.as_ref().and_then(|gate| gate.edge.local.clone());
             let lease = chain.lease.clone();
@@ -747,6 +798,7 @@ struct Guard {
 
 /// A call that is open. Dropped before its end, it cancels.
 struct Open {
+    audit: Option<crate::audit::Span>,
     guard: Option<Guard>,
     stop_input: Option<AbortHandle>,
     id: u32,
@@ -760,6 +812,15 @@ struct Open {
 impl Open {
     /// The next event, or `None` once the inbox is closed and empty.
     fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<Option<Event>> {
+        let event = self.read_event(cx);
+        if let Poll::Ready(Some(Event::End(end))) = &event
+            && let Some(mut span) = self.audit.take()
+        {
+            span.end(end.as_ref().err());
+        }
+        event
+    }
+    fn read_event(&mut self, cx: &mut Context<'_>) -> Poll<Option<Event>> {
         if let Some(g) = &mut self.guard && g.lease.poll_revoked(cx).is_ready() {
             cancel(&self.shared, self.id, Some(&g.cancelled));
             return Poll::Ready(Some(Event::End(Err(crate::peer_access::denied()))));
@@ -827,6 +888,16 @@ impl Stream for Items {
         Poll::Ready(match event {
             Some(Event::Item(received)) => {
                 let raw = item(received);
+                if let Err(error) = crate::failure::reply(&raw) {
+                    let call = &mut self.call;
+                    cancel(
+                        &call.shared,
+                        call.id,
+                        call.guard.as_ref().map(|g| g.cancelled.as_ref()),
+                    );
+                    call.finish();
+                    return Poll::Ready(Some(Err(Error::Failed(error))));
+                }
                 self.taken += 1;
                 stamp!((self.call.id, self.taken), Took);
                 if self.taken.is_multiple_of(TOP_UP) {
@@ -958,7 +1029,14 @@ impl Passed {
             Poll::Ready(event) => event,
         };
         Poll::Ready(match event {
-            Some(Event::Item(received)) => Some(Ok(item(received))),
+            Some(Event::Item(received)) => {
+                let value = item(received);
+                if let Err(error) = crate::failure::reply(&value) {
+                    self.open = Err(None);
+                    return Poll::Ready(Some(Err(error)));
+                }
+                Some(Ok(value))
+            }
             Some(Event::End(end)) => {
                 call.finish();
                 end.err().map(Err)
@@ -987,8 +1065,4 @@ fn encode(params: &impl Serialize) -> Result<Option<Raw>, Error> {
 /// An item's body, as its head's read found it.
 fn item(received: Received) -> Raw {
     received.into_body().expect("an item has a body")
-}
-
-fn null() -> Raw {
-    Raw::of(&()).expect("null is JSON")
 }

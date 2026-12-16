@@ -200,3 +200,66 @@ async fn a_saved_peer_cannot_outlive_its_parent_invocation() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn audit_follows_the_origin_and_records_refusals_at_the_gate_that_decided() {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+    let allow = Arc::new(AtomicBool::new(true));
+    let policy = allow.clone();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let output = log.clone();
+    plexus::main(activations![Studio, Kiln(1)])
+        .grant_peer::<Kiln>("studio", move |_| {
+            if !policy.load(Ordering::SeqCst) {
+                return Err(plexus::fail("forbidden", "sensitive", ()));
+            }
+            Ok(plexus::PeerLease::until(std::future::pending()))
+        })
+        .configure(move |host| {
+            host.authorize_grants(|c, _, _| c.principal() == "activation:studio");
+            host.audit_calls(move |c| {
+                let id = c.id;
+                let name = c.method.to_owned();
+                let actor = c.origin.unwrap().principal().to_owned();
+                let peers = c
+                    .services
+                    .iter()
+                    .map(|s| s.principal().to_owned())
+                    .collect::<Vec<_>>();
+                let out = output.clone();
+                Box::new(move |end| out.lock().unwrap().push((name, actor, peers, id, end)))
+            });
+        })
+        .with_listener(move |host| async move {
+            let (a, b) = plexus::pair();
+            tokio::spawn(host.serve_as(b, plexus::Caller::new("user:rae")));
+            let (client, driver) = plexus::Connection::new(a, None);
+            tokio::spawn(driver);
+            let args = json!({"degrees":4});
+            assert!(client.call("kiln.fire", &args).await.is_err());
+            assert_eq!(client.call("studio.fire", &args).await.unwrap().get(), "5");
+            allow.store(false, Ordering::SeqCst);
+            assert!(client.call("studio.fire", args).await.is_err());
+            let rows = log.lock().unwrap();
+            assert_eq!(rows.len(), 5, "{rows:?}");
+            assert_eq!(rows[0].4.layer, "grant");
+            assert_eq!(rows[0].4.outcome, "refused");
+            assert_eq!(rows[3].4.layer, "peer");
+            assert_eq!(rows[3].4.outcome, "refused");
+            for pair in rows[1..].chunks_exact(2) {
+                let [child, root] = pair else { unreachable!() };
+                assert_eq!(child.1, "user:rae");
+                assert_eq!(child.2, ["activation:studio"]);
+                assert_eq!(child.3.trace, root.3.trace);
+                assert_eq!(child.3.parent, Some(root.3.span));
+                assert_ne!(child.3.span, root.3.span);
+            }
+            Ok(())
+        })
+        .run_async()
+        .await
+        .unwrap();
+}

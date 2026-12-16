@@ -10,6 +10,7 @@ const ORDER: &[&str] = &[
     "failure",
     "credit",
     "channel",
+    "audit",
     "input",
     "peer_access",
     "connection",

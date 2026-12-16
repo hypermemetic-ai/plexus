@@ -225,7 +225,7 @@ async fn a_cancel_drops_what_the_method_holds() {
         async move {
             *held.0.lock().unwrap() = "running";
             futures::future::pending::<()>().await;
-            raw(&())
+            raw(&json!({}))
         }
     });
     let until = async |want: &str| {
@@ -279,7 +279,7 @@ async fn calls_run_at_once() {
     });
     server.method("kiln.open", move |_| {
         release.lock().unwrap().take().unwrap().send(()).unwrap();
-        async { raw(&()) }
+        async { raw(&json!({})) }
     });
     let conn = connect(server, None);
     let waiting = conn.call("kiln.wait", ());
@@ -427,4 +427,171 @@ async fn a_channel_closing_mid_batch() {
     }
     assert!(matches!(items.next().await, Some(Err(Error::Closed))));
     assert!(matches!(call.await, Err(Error::Closed)));
+}
+
+#[tokio::test]
+async fn null_items_fail_and_only_streams_can_end_without_an_item() {
+    let mut server = Server::new();
+    server.method("lookup.empty", |_| async { raw(&json!(null)) });
+    server.method("lookup.no", |_| async { raw(&false) });
+    server.method("lookup.missing", |_| async {
+        Err(plexus::fail("missing", "Nothing was saved.", ()))
+    });
+    server.stream("lookup.many", |_| {
+        futures::stream::iter([raw(&42), raw(&()), raw(&0)])
+    });
+    server.stream("lookup.none", |_| futures::stream::empty());
+    let conn = connect(server, None);
+    for method in ["lookup.empty", "lookup.none", "lookup.many"] {
+        let e = conn.call(method, ()).await.unwrap_err();
+        assert_eq!(e.code(), Some("invalid-result"), "{method}");
+    }
+    assert_eq!(
+        conn.call("lookup.missing", ()).await.unwrap_err().code(),
+        Some("missing")
+    );
+    let mut stream = conn.stream("lookup.many", ()).unwrap();
+    assert_eq!(stream.next().await.unwrap().unwrap().get(), "42");
+    assert_eq!(
+        stream.next().await.unwrap().unwrap_err().code(),
+        Some("invalid-result")
+    );
+    assert!(stream.next().await.is_none());
+    assert!(
+        conn.stream("lookup.none", ())
+            .unwrap()
+            .next()
+            .await
+            .is_none()
+    );
+    assert_eq!(conn.call("lookup.no", ()).await.unwrap().get(), "false");
+}
+
+#[plexus::activation]
+mod lookup {
+    pub struct Lookup;
+    pub type Maybe = Option<String>;
+    pub enum Problem {
+        Storage,
+    }
+    impl Lookup {
+        pub fn missing(&self) -> Option<String> {
+            None
+        }
+        pub fn find(&self, key: String) -> Result<Maybe, Problem> {
+            match key.as_str() {
+                "" => Ok(None),
+                "broken" => Err(Problem::Storage),
+                _ => Ok(Some(key)),
+            }
+        }
+        pub fn save(&self) -> Result<(), Problem> {
+            Ok(())
+        }
+        pub fn changes(
+            &self,
+            fail: bool,
+        ) -> Result<impl Iterator<Item = Result<Maybe, Problem>>, Problem> {
+            if fail {
+                return Err(Problem::Storage);
+            }
+            Ok([
+                Ok(Some("first".into())),
+                Ok(None),
+                Err(Problem::Storage),
+                Ok(Some("never".into())),
+            ]
+            .into_iter())
+        }
+        pub fn broken(&self) -> impl Iterator<Item = Result<bool, Problem>> {
+            [Err(Problem::Storage)].into_iter()
+        }
+    }
+}
+
+#[tokio::test]
+async fn absence_and_failed_reads_are_distinct_for_generated_peers() {
+    use plexus::{PeerInterface, Serve};
+    let mut server = Server::new();
+    lookup::Lookup.serve(&mut server, "lookup");
+    let conn = connect(server, None);
+    assert_eq!(
+        conn.call("lookup.missing", ()).await.unwrap().get(),
+        r#""none""#
+    );
+    assert_eq!(
+        conn.call("lookup.find", json!({"key":"none"}))
+            .await
+            .unwrap()
+            .get(),
+        r#"{"some":"none"}"#
+    );
+    assert_eq!(conn.call("lookup.save", ()).await.unwrap().get(), "{}");
+    let peer = lookup::Lookup::client(conn);
+    assert_eq!(peer.missing().await.unwrap(), None);
+    assert_eq!(peer.find("".into()).await.unwrap(), None);
+    assert_eq!(
+        peer.find("none".into()).await.unwrap().as_deref(),
+        Some("none")
+    );
+    assert_eq!(
+        peer.find("broken".into()).await.unwrap_err().code(),
+        Some("storage")
+    );
+    peer.save().await.unwrap();
+    let mut items = peer.changes(false).unwrap();
+    assert_eq!(
+        items.next().await.unwrap().unwrap().as_deref(),
+        Some("first")
+    );
+    assert_eq!(items.next().await.unwrap().unwrap(), None);
+    assert_eq!(
+        items.next().await.unwrap().unwrap_err().code(),
+        Some("storage")
+    );
+    assert!(items.next().await.is_none());
+    assert_eq!(
+        peer.changes(true)
+            .unwrap()
+            .next()
+            .await
+            .unwrap()
+            .unwrap_err()
+            .code(),
+        Some("storage")
+    );
+    assert_eq!(
+        peer.broken()
+            .unwrap()
+            .next()
+            .await
+            .unwrap()
+            .unwrap_err()
+            .code(),
+        Some("storage")
+    );
+}
+
+#[test]
+fn malformed_absence_and_null_values_are_invalid() {
+    for v in [
+        json!(null),
+        json!({"none":null}),
+        json!({"some":null}),
+        json!({}),
+        json!({"some":"x","other":2}),
+    ] {
+        assert_eq!(
+            plexus::__private::peer_optional::<serde_json::Value>(raw(&v).unwrap())
+                .unwrap_err()
+                .code(),
+            Some("invalid-result")
+        );
+    }
+    assert_eq!(
+        plexus::__private::optional(&Some(json!(null)))
+            .unwrap_err()
+            .code,
+        "invalid-result"
+    );
 }

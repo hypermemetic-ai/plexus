@@ -134,3 +134,34 @@ pub fn decode<T: serde::de::DeserializeOwned>(raw: crate::Raw) -> Result<T, crat
     serde_json::from_str(raw.get())
         .map_err(|e| crate::Error::Failed(fail("invalid-result", &e.to_string(), ())))
 }
+
+use crate::failure::{Optional, failure, reply};
+#[doc(hidden)]
+pub fn peer_optional<T: serde::de::DeserializeOwned>(
+    value: crate::Raw,
+) -> Result<Option<T>, crate::Error> {
+    let invalid = || crate::Error::Failed(failure("invalid-result", "invalid optional reply"));
+    // Serde also accepts {"none":null} as a unit variant. Only the string
+    // tag is canonical, and even a JSON value inside Some must be present.
+    let parsed =
+        serde_json::from_str::<Optional<crate::Raw>>(value.get()).map_err(|_| invalid())?;
+    match parsed {
+        Optional::None if value.get().trim().starts_with('"') => Ok(None),
+        Optional::Some(v) if reply(&v).is_ok() => serde_json::from_str(v.get())
+            .map(Some)
+            .map_err(|_| invalid()),
+        _ => Err(invalid()),
+    }
+}
+
+#[doc(hidden)]
+pub fn peer_ack(value: crate::Raw) -> Result<(), crate::Error> {
+    if value.get() == "{}" {
+        Ok(())
+    } else {
+        Err(crate::Error::Failed(failure(
+            "invalid-result",
+            "expected a command acknowledgement",
+        )))
+    }
+}
