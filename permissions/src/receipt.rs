@@ -46,7 +46,7 @@ pub fn classify(name: &str, control: bool) -> Option<(&'static str, bool)> {
     }
     Some(match (root, method) {
         ("computer", "access") => ("connect", false),
-        ("dispatch", "sessions" | "watch" | "screen" | "events" | "_hash" | "_ir") => {
+        ("dispatch", "sessions" | "messages" | "watch" | "screen" | "events" | "_hash" | "_ir") => {
             ("terminal.read", false)
         }
         // Project skills are private to writers. Opening the picker sends no input.

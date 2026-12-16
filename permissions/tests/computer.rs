@@ -294,6 +294,7 @@ fn only_dispatch_calls_get_terminal_grants_and_receipts() {
         for (method, write) in [
             ("sessions", false),
             ("events", false),
+            ("messages", false),
             ("screen", false),
             ("watch", false),
             ("_ir", false),

@@ -9,6 +9,7 @@ fn main() {
         ("computer.access", "", false),
         ("dispatch.sessions", "", false),
         ("dispatch.events", "", false),
+        ("dispatch.messages", "", false),
         ("dispatch.watch", "", false),
         ("dispatch.screen", "", false),
         ("dispatch._hash", "", false),
