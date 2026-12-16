@@ -118,7 +118,7 @@ pub use plexus_macros::{activation, Context};
 pub use plexus_proto::{Failure, Raw};
 #[cfg(not(target_arch = "wasm32"))]
 pub use served::{Serve, serve};
-pub use server::{OPERATOR_CALL, Server};
+pub use server::{CallGuard, OPERATOR_CALL, Server};
 #[cfg(feature = "store")]
 pub use store::Store;
 

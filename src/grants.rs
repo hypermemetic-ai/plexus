@@ -277,6 +277,9 @@ impl Grants {
                 "this peer may not forward the caller on this method",
             )
         };
+        if peer.restricted() {
+            return Err(denied());
+        }
         let allowed = self.forwarders.get(peer.principal()).ok_or_else(denied)?;
         let call = forwarded(open.params)?;
         let path = keyed_path(&call.method)?;
