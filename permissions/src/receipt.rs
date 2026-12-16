@@ -40,7 +40,7 @@ pub enum Stage {
 /// Return the required operation and whether an answer belongs in history.
 /// Root and method are checked together on both ends of the channel.
 pub fn classify(name: &str, control: bool) -> Option<(&'static str, bool)> {
-    let (root, method) = crate::computer::method_parts(name)?;
+    let (root, method) = name.split_once('.')?;
     if control && name != "desktop.open" {
         return None;
     }

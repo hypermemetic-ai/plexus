@@ -177,16 +177,6 @@ pub struct Permit {
     pub revision: u64,
     pub operations: BTreeSet<String>,
 }
-
-/// Both generations of terminal clients reach the same Dispatch methods.
-/// Use the same spelling for grant and receipt classification while retaining
-/// the caller's original address on the actual call and in its receipt.
-pub(crate) fn method_parts(name: &str) -> Option<(&str, &str)> {
-    let (root, method) = name.split_once('.')?;
-    let root = if root == "locus" { "dispatch" } else { root };
-    Some((root, method))
-}
-
 impl Permit {
     /// A private channel is useful only for its original session and browser.
     /// The caller and ingress are supplied by the Plexus runtime.
@@ -197,7 +187,7 @@ impl Permit {
         };
         // Restrict again at dispatch even when the signed permit includes
         // several services. Only the paired connection can carry both.
-        let Some((root, method)) = method_parts(call.method) else {
+        let Some((root, method)) = call.method.split_once('.') else {
             return false;
         };
         let family = match workload {
@@ -224,7 +214,7 @@ impl Permit {
     }
 
     pub fn allows_method(&self, name: &str, raw: Option<&plexus::Raw>) -> bool {
-        let Some((root, method)) = method_parts(name) else {
+        let Some((root, method)) = name.split_once('.') else {
             return false;
         };
         let has = |s: &str| self.operations.contains(s);

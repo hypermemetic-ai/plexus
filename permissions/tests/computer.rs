@@ -276,11 +276,13 @@ fn workload_requires_its_own_live_browser_identity_and_route() {
 }
 
 #[test]
-fn dispatch_and_legacy_clients_have_identical_grants_and_receipts() {
+fn only_dispatch_calls_get_terminal_grants_and_receipts() {
     use plexus::{PeerCall, Route};
     use plexus_permissions::receipt::classify;
 
     let user = Caller::new("key:browser");
+    let reader = permit(&["terminal.read", "desktop.view"]);
+    let writer = permit(&["terminal.read", "terminal.write", "desktop.view"]);
     for workload in ["paired", "terminal.read", "desktop.view"] {
         let ingress = Route::PrivateMls {
             peer: "key:browser".into(),
@@ -289,49 +291,54 @@ fn dispatch_and_legacy_clients_have_identical_grants_and_receipts() {
             workload: workload.into(),
             session: "s".into(),
         };
-        for root in ["dispatch", "locus"] {
-            for (method, write) in [
-                ("sessions", false),
-                ("events", false),
-                ("screen", false),
-                ("watch", false),
-                ("_ir", false),
-                ("_hash", false),
-                ("start", true),
-                ("write", true),
-                ("attach", true),
-                ("stop", true),
-                ("resize", true),
-                ("type", true),
-            ] {
-                let name = format!("{root}.{method}");
-                let op = if write {
-                    "terminal.write"
-                } else {
-                    "terminal.read"
+        for (method, write) in [
+            ("sessions", false),
+            ("events", false),
+            ("screen", false),
+            ("watch", false),
+            ("_ir", false),
+            ("_hash", false),
+            ("start", true),
+            ("write", true),
+            ("attach", true),
+            ("stop", true),
+            ("resize", true),
+            ("type", true),
+        ] {
+            let name = format!("dispatch.{method}");
+            let old = format!("locus.{method}");
+            assert!(!writer.allows_method(&old, None), "{old}");
+            assert_eq!(classify(&old, false), None, "{old}");
+            let op = if write {
+                "terminal.write"
+            } else {
+                "terminal.read"
+            };
+            assert_eq!(classify(&name, false), Some((op, write)));
+            for input in [false, true] {
+                let call = PeerCall {
+                    origin: Some(&user),
+                    ingress: &ingress,
+                    egress: None,
+                    services: &[],
+                    method: &name,
+                    destination: "dispatch",
+                    params: None,
+                    input,
                 };
-                assert_eq!(classify(&name, false), Some((op, write)));
-                for input in [false, true] {
-                    let call = PeerCall {
-                        origin: Some(&user),
-                        ingress: &ingress,
-                        egress: None,
-                        services: &[],
-                        method: &name,
-                        destination: root,
-                        params: None,
-                        input,
-                    };
-                    let allowed = workload != "desktop.view" && input == (method == "type");
-                    let reader = permit(&["terminal.read", "desktop.view"]);
-                    let writer = permit(&["terminal.read", "terminal.write", "desktop.view"]);
-                    assert_eq!(
-                        reader.admits(&call, workload, "s"),
-                        allowed && !write,
-                        "{name}"
-                    );
-                    assert_eq!(writer.admits(&call, workload, "s"), allowed, "{name}");
-                }
+                let allowed = workload != "desktop.view" && input == (method == "type");
+                let retired = PeerCall {
+                    method: &old,
+                    destination: "locus",
+                    ..call
+                };
+                assert!(!writer.admits(&retired, workload, "s"), "{old}");
+                assert_eq!(
+                    reader.admits(&call, workload, "s"),
+                    allowed && !write,
+                    "{name}"
+                );
+                assert_eq!(writer.admits(&call, workload, "s"), allowed, "{name}");
             }
         }
     }
