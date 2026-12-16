@@ -238,7 +238,7 @@ impl Permit {
         match root {
             "dispatch" => match method {
                 "sessions" | "watch" | "screen" | "events" => has("terminal.read"),
-                "start" | "type" | "write" | "attach" | "resize" | "stop" => {
+                "catalog" | "start" | "type" | "write" | "attach" | "resize" | "stop" => {
                     has("terminal.read") && has("terminal.write")
                 }
                 _ => false,

@@ -49,6 +49,8 @@ pub fn classify(name: &str, control: bool) -> Option<(&'static str, bool)> {
         ("dispatch", "sessions" | "watch" | "screen" | "events" | "_hash" | "_ir") => {
             ("terminal.read", false)
         }
+        // Project skills are private to writers. Opening the picker sends no input.
+        ("dispatch", "catalog") => ("terminal.write", false),
         ("dispatch", "start" | "type" | "write" | "attach" | "resize" | "stop") => {
             ("terminal.write", true)
         }

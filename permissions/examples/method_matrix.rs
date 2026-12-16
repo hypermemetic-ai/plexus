@@ -13,6 +13,7 @@ fn main() {
         ("dispatch.screen", "", false),
         ("dispatch._hash", "", false),
         ("dispatch._ir", "", false),
+        ("dispatch.catalog", "", false),
         ("dispatch.start", "", false),
         ("dispatch.type", "", true),
         ("dispatch.write", "", false),

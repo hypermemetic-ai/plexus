@@ -164,7 +164,7 @@ fn operations_are_exact_and_input_needs_both_grants() {
     let read = permit(&["terminal.read"]);
     let write = permit(&["terminal.write"]);
     let both = permit(&["terminal.read", "terminal.write"]);
-    for action in ["start", "write", "type", "attach", "resize", "stop"] {
+    for action in ["catalog", "start", "write", "type", "attach", "resize", "stop"] {
         let name = format!("dispatch.{action}");
         assert!(!read.allows_method(&name, None));
         assert!(!write.allows_method(&name, None));
@@ -298,6 +298,7 @@ fn only_dispatch_calls_get_terminal_grants_and_receipts() {
             ("watch", false),
             ("_ir", false),
             ("_hash", false),
+            ("catalog", true),
             ("start", true),
             ("write", true),
             ("attach", true),
@@ -314,7 +315,7 @@ fn only_dispatch_calls_get_terminal_grants_and_receipts() {
             } else {
                 "terminal.read"
             };
-            assert_eq!(classify(&name, false), Some((op, write)));
+            assert_eq!(classify(&name, false), Some((op, write && method != "catalog")));
             for input in [false, true] {
                 let call = PeerCall {
                     origin: Some(&user),
