@@ -1,5 +1,5 @@
 //! The sealed channel's records (RELAY-9, RELAY-12), byte for byte as
-//! `simple-relay`'s README "Frames, receipts and session lifetime" has them
+//! `plexus-relay`'s README "Frames, receipts and session lifetime" has them
 //! and as the page (`browser/channel.ts`) sends them. Each record is the
 //! plaintext of one MLS private application message.
 use plexus::bytes::{Buf, Bytes};

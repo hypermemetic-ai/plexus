@@ -1,6 +1,6 @@
 # App2 group authorization · executable proof suite
 
-Run `./verify.sh` with Lean 4.8.0, Python 3 and a Rust compiler supporting edition 2024. This rebuilds the decision table from the included Rust fixture and checks all Lean files with warnings as errors. No Lean dependencies. The recorded run used rustc 1.97.1. To extract the Rust blocks again, pass the path to simple-relay/plexus-desktop/src/lib.rs as the sole argument. The extractor prints the source digest and compares both extracted authorization blocks byte for byte with the checked fixture.
+Run `./verify.sh` with Lean 4.8.0, Python 3 and a Rust compiler supporting edition 2024. This rebuilds the decision table from the included Rust fixture and checks all Lean files with warnings as errors. No Lean dependencies. The recorded run used rustc 1.97.1. To extract the Rust blocks again, pass the path to plexus-desktop/src/lib.rs as the sole argument. The extractor prints the source digest and compares both extracted authorization blocks byte for byte with the checked fixture.
 
 ## Main claim
 
@@ -46,7 +46,7 @@ the fixture. Keep `NativeObserved.lean` in source control and inspect changes.
 
 ```sh
 cd permissions
-formal/verify.sh "$PWD/../../plexus-relay/plexus-desktop/src/lib.rs"
+formal/verify.sh "$PWD/../../plexus-desktop/src/lib.rs"
 ```
 
 Lean checks all 16 modules, including dependent models, with warnings as

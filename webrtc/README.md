@@ -49,7 +49,7 @@ try {
 
 Each association uses one reliable ordered data channel. The `plexus/1` protocol carries up to 32 MiB per frame. Each binary message starts with 0 for a full 16,383-byte continuation or 1 for a final fragment of up to 16,383 bytes. A single 1 represents an empty frame. For existing protocols use `raw_listener` and `openDataChannel` with a distinct label. The raw path preserves nonempty binary messages up to 64 KiB and leaves protocol validation to the application.
 
-Run `cargo test --locked` here for native peers. The separate simple-relay fixture in `check/desktop.test.mjs` exercises browser MLS signaling, a debug-only Echo service, desktop permissions and both direct and forced TURN connections.
+Run `cargo test --locked` here for native peers. The separate relay fixture in `../../plexus-relay/check/desktop.test.mjs` exercises browser MLS signaling, a debug-only Echo service, desktop permissions and both direct and forced TURN connections.
 
 ## Send a video track with a data channel
 

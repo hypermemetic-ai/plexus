@@ -1,5 +1,5 @@
 //! The opening end, written in Rust to the records the page sends
-//! (`simple-relay/browser/channel.ts`): a key that is a member of a
+//! (`plexus-relay/browser/channel.ts`): a key that is a member of a
 //! destination's group sends to the inbox and watches the outbox.
 //!
 //! Only a record the group's committer (the machine) sealed is read; any
