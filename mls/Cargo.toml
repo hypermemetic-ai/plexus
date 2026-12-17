@@ -14,7 +14,7 @@ plexus-permissions = { path = "../permissions" }
 sha2 = "0.10"
 plexus-rpc = { path = "..", features = ["tls"] }
 # The relay's typed clients alone: no store, no SQLite of the relay's.
-plexus-relay = { path = "../../simple-relay", default-features = false }
+plexus-relay = { path = "../../plexus-relay", default-features = false }
 plexus-mls-endpoint = { path = "../../plexus-transport/crates/plexus-transport-mls/endpoint" }
 plexus-transport-mls = { path = "../../plexus-transport/crates/plexus-transport-mls" }
 base64 = "0.22"

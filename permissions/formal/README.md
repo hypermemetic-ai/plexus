@@ -46,7 +46,7 @@ the fixture. Keep `NativeObserved.lean` in source control and inspect changes.
 
 ```sh
 cd permissions
-formal/verify.sh "$PWD/../../simple-relay/plexus-desktop/src/lib.rs"
+formal/verify.sh "$PWD/../../plexus-relay/plexus-desktop/src/lib.rs"
 ```
 
 Lean checks all 16 modules, including dependent models, with warnings as
