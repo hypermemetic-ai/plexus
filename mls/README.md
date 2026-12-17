@@ -1,11 +1,13 @@
 # plexus-mls
 
-This source branch requires access to `plexus-relay`. Check out the matching
-`LSHIP-2/relay-source` branch of `simple-relay` alongside `plexus` in the same
-parent directory. From the `plexus` checkout, run the following command.
+Check out the `LSHIP-2/relay-source` branch of both public repositories in the
+same parent directory. Cargo resolves the relay dependency through the sibling
+directory named `plexus-relay`.
 
 ```sh
-cargo test --locked --manifest-path mls/Cargo.toml
+git clone --single-branch --branch LSHIP-2/relay-source https://github.com/hypermemetic-ai/plexus.git
+git clone --single-branch --branch LSHIP-2/relay-source https://github.com/hypermemetic-ai/plexus-relay.git
+cargo test --locked --manifest-path plexus/mls/Cargo.toml
 ```
 
 The relay integration tests build a local relay process. You can set

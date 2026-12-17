@@ -21,7 +21,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-const SIMPLE_RELAY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../simple-relay");
+const SIMPLE_RELAY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../plexus-relay");
 
 fn relay_binary() -> &'static Path {
     static BIN: OnceLock<PathBuf> = OnceLock::new();

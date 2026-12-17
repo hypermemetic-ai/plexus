@@ -4,7 +4,7 @@
 //! `simple_relay`, which keeps only ciphertext: each record is one MLS
 //! private application message on one of the destination's two logs, the
 //! inbox (members to machine) and the outbox (machine to members). The
-//! records are RELAY-9's and RELAY-12's, byte for byte (`simple-relay`'s
+//! records are RELAY-9's and RELAY-12's, byte for byte (`plexus-relay`'s
 //! README, "Frames, receipts and session lifetime"), so a Rust [`Member`]
 //! and today's page are the same to a [`Machine`].
 //!
